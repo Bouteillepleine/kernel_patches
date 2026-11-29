@@ -207,9 +207,21 @@ jobs:
           fi
           [ "$rc" = 0 ] || { echo "::error::patch exited $rc on $V"; exit 1; }
           DRIFT=$(grep -E 'fuzz|offset' "$RUNNER_TEMP/adios_patch.log" | tr '\n' ' ' || true)
-          [ -z "$DRIFT" ] || echo "::warning::ADIOS applied with drift on $V: $DRIFT"
+          [ -z "$DRIFT" ] || echo "::notice::ADIOS applied with drift on $V: $DRIFT"
           echo "ADIOS_DRIFT=${DRIFT:+yes}" >> "$GITHUB_ENV"
           test -f block/adios.c || { echo "::error::block/adios.c missing after patch"; exit 1; }
+          # Fuzz is fine as long as every hook still lands where it belongs.
+          GET_DEFAULT=$(awk '/^static struct elevator_type \*elevator_get_default\(/{f=1} f{print} f&&/^}/{exit}' block/elevator.c)
+          for want in 'CONFIG_MQ_IOSCHED_DEFAULT_ADIOS' '"adios"' 'mq-deadline'; do
+            grep -qF -- "$want" <<< "$GET_DEFAULT" \
+              || { echo "::error::$want not inside elevator_get_default() on $V"; echo "$GET_DEFAULT"; exit 1; }
+          done
+          grep -qE '^obj-\$\(CONFIG_MQ_IOSCHED_ADIOS\)[[:space:]]+\+= adios\.o' block/Makefile \
+            || { echo "::error::adios.o rule missing from block/Makefile on $V"; exit 1; }
+          for c in MQ_IOSCHED_ADIOS MQ_IOSCHED_DEFAULT_ADIOS; do
+            grep -q "^config $c\$" block/Kconfig.iosched || { echo "::error::config $c missing on $V"; exit 1; }
+          done
+          echo "hooks in place: elevator_get_default(), block/Makefile, block/Kconfig.iosched"
           DEF=arch/arm64/configs/gki_defconfig
           if ! grep -q '^CONFIG_MQ_IOSCHED_ADIOS=' "$DEF"; then
             printf 'CONFIG_MQ_IOSCHED_ADIOS=y\nCONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y\n' >> "$DEF"
