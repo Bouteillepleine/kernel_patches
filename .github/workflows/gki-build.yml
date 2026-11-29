@@ -139,5 +139,17 @@ jobs:
           echo "tcp_bbr3 compiled:  ${BBEV:-<none>}"
           echo "tcp_plb  compiled:  ${PLBEV:-<none>}"
           [ -n "$IMG" ] || { echo "::error::no Image built"; exit 1; }
-          [ -n "$BBEV" ] && echo "✅ GKI build SUCCEEDED, BBRv3 (tcp_bbr3) compiled in for ${{ inputs.version }}" \
-                         || echo "::warning::Image built but no tcp_bbr3 evidence found (BBR3 may not be enabled)"
+          # Older bazel keeps no objects, so prove it from System.map. Only
+          # tcp_bbr3.c defines bbr3_register; tcp_bbr_cong_ops is plain BBR's too.
+          MAP="$(dirname "$IMG")/System.map"
+          [ -f "$MAP" ] || MAP=$(find -L . -name System.map -type f 2>/dev/null | head -1)
+          echo "System.map:         ${MAP:-<none>}"
+          if [ -n "$MAP" ]; then
+            grep -qE ' [tT] bbr3_register$' "$MAP" \
+              || { echo "::error::bbr3_register missing from System.map, BBR3 is not built in"; exit 1; }
+            echo "✅ GKI build SUCCEEDED, BBRv3 (bbr3_register in System.map) built in for ${{ inputs.version }}"
+          elif [ -n "$BBEV" ]; then
+            echo "✅ GKI build SUCCEEDED, BBRv3 (tcp_bbr3) compiled in for ${{ inputs.version }}"
+          else
+            echo "::warning::Image built but no System.map or tcp_bbr3 evidence found"
+          fi
