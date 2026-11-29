@@ -1,0 +1,274 @@
+name: 🧩 GKI KMI-verify ADIOS patch
+
+# Builds vanilla Google GKI ACK twice per KMI branch, once stock and once with the
+# experimental/adios_ioscheduler_<K>.patch the OnePlus builders pick for that
+# kernel, applied the way they apply it. Fails unless vmlinux.symvers and
+# Module.symvers come out byte-identical and ADIOS is linked in. CRCs are derived
+# from types (genksyms up to 6.6, gendwarfksyms on 6.12), so the lto=none the
+# runner needs does not move them.
+#
+# android13-5.10 is left out: no builder targets it, and the 5.10 patch is written
+# for android12-5.10's non-const list_sort comparator, which android13-5.10 changed.
+#
+# workflow_dispatch only works once this file is on the default branch, so pushes
+# to any other branch that touch the ADIOS patches run it too.
+
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: 'comma-separated android<A>-<K> KMI branches'
+        required: true
+        default: 'android12-5.10,android13-5.15,android14-5.15,android14-6.1,android15-6.6,android16-6.12'
+  push:
+    branches-ignore: [main]
+    paths:
+      - 'experimental/adios_ioscheduler_*.patch'
+      - '.github/workflows/gki-build-adios.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gki-adios-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ALL_KMI: 'android12-5.10,android13-5.15,android14-5.15,android14-6.1,android15-6.6,android16-6.12'
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.m.outputs.versions }}
+    steps:
+      - id: m
+        env:
+          IN: ${{ github.event.inputs.versions }}
+        run: |
+          set -euo pipefail
+          V="${IN:-$ALL_KMI}"
+          J=$(printf '%s' "$V" | jq -Rc 'split(",") | map(gsub("\\s"; "")) | map(select(length > 0))')
+          echo "versions=$J" >> "$GITHUB_OUTPUT"
+          echo "KMI branches: $J"
+
+  build:
+    needs: matrix
+    name: ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.matrix.outputs.versions) }}
+    env:
+      V: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: kp
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /opt/hostedtoolcache /usr/local/lib/android /usr/share/dotnet \
+            /usr/local/.ghcup /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY" || true
+          sudo apt-get -qq purge -y '^dotnet-.*' '^llvm-.*' azure-cli google-cloud-cli \
+            microsoft-edge-stable google-chrome-stable firefox || true
+          sudo apt-get -qq autoremove -y; sudo apt-get -qq clean; df -h /
+
+      - name: Install deps
+        run: |
+          sudo apt-get -qq update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y \
+            build-essential git curl python3 python3-pip flex bison libssl-dev \
+            libelf-dev bc rsync unzip zip lld
+          mkdir -p ~/bin
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          git config --global user.email ci@ci; git config --global user.name ci
+          git config --global color.ui false
+
+      - name: Pick the ADIOS patch the builders use
+        run: |
+          set -euo pipefail
+          K="${V#*-}"
+          case "$K" in
+            6.12|6.6|6.1|5.15|5.10) P="kp/experimental/adios_ioscheduler_${K}.patch" ;;
+            *) echo "::error::no ADIOS patch routed for $K"; exit 1 ;;
+          esac
+          test -f "$P" || { echo "::error::$P missing"; exit 1; }
+          AV=$(grep -m1 -oE 'ADIOS_VERSION "[^"]+"' "$P" | cut -d'"' -f2 || true)
+          echo "ADIOS_PATCH=$GITHUB_WORKSPACE/$P" >> "$GITHUB_ENV"
+          echo "ADIOS_VER=${AV:-unknown}" >> "$GITHUB_ENV"
+          echo "$V -> $P (ADIOS ${AV:-unknown})"
+
+      - name: Sync GKI source
+        run: |
+          set -euo pipefail
+          mkdir gki && cd gki
+          repo init --depth=1 -u https://android.googlesource.com/kernel/manifest \
+            -b "common-$V" < /dev/null
+          repo sync -c -j"$(nproc)" --no-tags --optimized-fetch --prune --force-sync
+          test -d common || { echo "::error::common/ missing after sync"; exit 1; }
+          SL=$(sed -n 's/^SUBLEVEL = //p' common/Makefile)
+          PL=$(sed -n 's/^PATCHLEVEL = //p' common/Makefile)
+          VV=$(sed -n 's/^VERSION = //p' common/Makefile)
+          echo "GKI_KVER=$VV.$PL.$SL" >> "$GITHUB_ENV"
+          echo "common @ $(git -C common rev-parse --short HEAD), $VV.$PL.$SL"
+
+      - name: Relax checks that lto=none trips (both builds)
+        run: |
+          set -euo pipefail
+          cd gki
+          # The ADIOS Kconfig is `default y`, so savedefconfig drops the explicit
+          # line and GKI's defconfig check would call it a mismatch.
+          for u in $(grep -rlIE 'check_defconfig\(\)|kleaf_internal_check_defconfig_minimized' . 2>/dev/null); do
+            perl -0777 -pi -e 's/(\bcheck_defconfig\s*\(\)\s*\{)/$1\n  return 0;/g;
+                                s/(\bfunction\s+check_defconfig\s*\{)/$1\n  return 0;/g;
+                                s/(\bkleaf_internal_check_defconfig_minimized\s*\(\)\s*\{)/$1\n  return 0;/g;
+                                s/(\bfunction\s+kleaf_internal_check_defconfig_minimized\s*\{)/$1\n  return 0;/g' "$u"
+          done
+          # lto=none drops the CFI exports from ksymtab, which trips kleaf's strict
+          # symbol-list check on the stock tree too. The symvers gate below is the
+          # KMI check here, so turn strict mode off the same way the BORE job does.
+          # Dict form (define_common_kernels, up to 6.6) quotes the key,
+          # kwarg form (kernel_build, 6.12) does not.
+          for bz in $(grep -rlIE '"?kmi_symbol_list"?[[:space:]]*[=:]' --include='BUILD.bazel' . 2>/dev/null | grep -vE '/build/kernel/'); do
+            echo "  relaxing KMI strict mode in $bz"
+            sed -i -E 's/("?kmi_symbol_list_strict_mode"?[[:space:]]*[=:][[:space:]]*)True/\1False/g' "$bz"
+            sed -i -E 's/("kmi_symbol_list_add_only"[[:space:]]*:[[:space:]]*)True/\1False/g' "$bz"
+            if grep -qE '"kmi_symbol_list"[[:space:]]*:' "$bz" && ! grep -qE 'kmi_symbol_list_strict_mode' "$bz"; then
+              sed -i -E '/^[[:space:]]*"kmi_symbol_list"[[:space:]]*:/a\        "kmi_symbol_list_strict_mode": False,' "$bz"
+            fi
+            left=$(grep -cE 'kmi_symbol_list_strict_mode"?[[:space:]]*[=:][[:space:]]*True' "$bz" || true)
+            [ "$left" = 0 ] || { echo "::error::$left strict_mode=True left in $bz"; exit 1; }
+          done
+          for bc in $(grep -rlI 'KMI_SYMBOL_LIST_STRICT_MODE' --include='build.config*' . 2>/dev/null); do
+            sed -i -E 's/^[[:space:]]*KMI_SYMBOL_LIST_STRICT_MODE=.*/KMI_SYMBOL_LIST_STRICT_MODE=/' "$bc"
+            echo "  disabled KMI strict mode in $bc"
+          done
+
+      - name: Write build and collect helpers
+        run: |
+          cat > "$RUNNER_TEMP/build.sh" <<'EOF'
+          #!/bin/bash
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/gki"
+          if [ -x tools/bazel ]; then
+            echo "== kleaf build (lto=none to fit runner memory) =="
+            tools/bazel build //common:kernel_aarch64 --lto=none --jobs=3 2>&1 | tail -300
+          else
+            echo "== legacy build.sh (LTO=none to fit runner memory) =="
+            rm -rf out
+            LTO=none BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh 2>&1 | tail -300
+          fi
+          EOF
+          cat > "$RUNNER_TEMP/collect.sh" <<'EOF'
+          #!/bin/bash
+          set -euo pipefail
+          dest="$1"; mkdir -p "$dest"
+          cd "$GITHUB_WORKSPACE/gki"
+          if [ -x tools/bazel ]; then root=bazel-bin/common; else root=out; fi
+          n=0
+          while IFS= read -r -d '' f; do
+            mkdir -p "$dest/$(dirname "$f")"
+            cp -L "$f" "$dest/$f"
+            n=$((n + 1))
+          done < <(find -L "$root" -type f \( -name vmlinux.symvers -o -name Module.symvers \
+                     -o -name System.map -o -name .config \) -print0 2>/dev/null)
+          echo "collected $n files into $dest:"
+          (cd "$dest" && find . -type f | sort)
+          EOF
+          chmod +x "$RUNNER_TEMP/build.sh" "$RUNNER_TEMP/collect.sh"
+
+      - name: Build stock GKI
+        run: |
+          "$RUNNER_TEMP/build.sh"
+          "$RUNNER_TEMP/collect.sh" "$RUNNER_TEMP/base"
+
+      - name: Clean between builds
+        run: |
+          cd gki
+          if [ -x tools/bazel ]; then tools/bazel clean; else rm -rf out; fi
+          df -h /
+
+      - name: Apply ADIOS the way the builders do
+        run: |
+          set -euo pipefail
+          echo "ADIOS $ADIOS_VER onto $V ($GKI_KVER)"
+          cd gki/common
+          if patch -p1 --ignore-whitespace -F 3 < "$ADIOS_PATCH" > "$RUNNER_TEMP/adios_patch.log" 2>&1; then rc=0; else rc=$?; fi
+          cat "$RUNNER_TEMP/adios_patch.log"
+          if find . -name '*.rej' -print -quit | grep -q .; then
+            echo "::error::ADIOS patch rejected hunks on $V"
+            find . -name '*.rej' -exec echo "=== {} ===" \; -exec cat {} \;
+            exit 1
+          fi
+          [ "$rc" = 0 ] || { echo "::error::patch exited $rc on $V"; exit 1; }
+          DRIFT=$(grep -E 'fuzz|offset' "$RUNNER_TEMP/adios_patch.log" | tr '\n' ' ' || true)
+          [ -z "$DRIFT" ] || echo "::warning::ADIOS applied with drift on $V: $DRIFT"
+          echo "ADIOS_DRIFT=${DRIFT:+yes}" >> "$GITHUB_ENV"
+          test -f block/adios.c || { echo "::error::block/adios.c missing after patch"; exit 1; }
+          DEF=arch/arm64/configs/gki_defconfig
+          if ! grep -q '^CONFIG_MQ_IOSCHED_ADIOS=' "$DEF"; then
+            printf 'CONFIG_MQ_IOSCHED_ADIOS=y\nCONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y\n' >> "$DEF"
+          fi
+          grep -n 'IOSCHED_ADIOS' "$DEF"
+
+      - name: Build GKI with ADIOS
+        run: |
+          "$RUNNER_TEMP/build.sh"
+          "$RUNNER_TEMP/collect.sh" "$RUNNER_TEMP/patched"
+
+      - name: KMI gate, symvers byte-identical and ADIOS linked in
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/base"; P="$RUNNER_TEMP/patched"
+          fail=0
+          mapfile -t SV < <(cd "$B" && find . -type f \( -name vmlinux.symvers -o -name Module.symvers \) | sort)
+          [ "${#SV[@]}" -gt 0 ] || { echo "::error::stock build produced no symvers"; exit 1; }
+          printf '%s\n' "${SV[@]}" | grep -q 'vmlinux.symvers$' \
+            || { echo "::error::no vmlinux.symvers in the stock build"; exit 1; }
+          nsym=0
+          for f in "${SV[@]}"; do
+            if [ ! -f "$P/$f" ]; then echo "::error::$f missing from the ADIOS build"; fail=1; continue; fi
+            nb=$(wc -l < "$B/$f")
+            case "$f" in *vmlinux.symvers) nsym=$nb ;; esac
+            if cmp -s "$B/$f" "$P/$f"; then
+              echo "IDENTICAL  $f  ($nb lines, sha256 $(sha256sum < "$B/$f" | cut -c1-16))"
+            else
+              echo "::error::$f differs ($nb -> $(wc -l < "$P/$f") lines)"
+              diff <(sort "$B/$f") <(sort "$P/$f") | head -80 || true
+              fail=1
+            fi
+          done
+          while IFS= read -r f; do
+            [ -f "$B/$f" ] || { echo "::error::$f only in the ADIOS build"; fail=1; }
+          done < <(cd "$P" && find . -type f \( -name vmlinux.symvers -o -name Module.symvers \) | sort)
+
+          SMB=$(find "$B" -name System.map | head -1)
+          SMP=$(find "$P" -name System.map | head -1)
+          [ -n "$SMB" ] && [ -n "$SMP" ] || { echo "::error::System.map missing"; exit 1; }
+          a0=$(grep -c ' adios_' "$SMB" || true)
+          a1=$(grep -c ' adios_' "$SMP" || true)
+          echo "adios_* symbols in System.map: stock=$a0 adios=$a1"
+          [ "$a0" = 0 ] || { echo "::error::stock build already has ADIOS"; fail=1; }
+          [ "$a1" -gt 0 ] || { echo "::error::ADIOS not linked into vmlinux"; fail=1; }
+          mapfile -t CF < <(find "$P" -name .config)
+          if [ "${#CF[@]}" -eq 0 ]; then
+            echo "::warning::no .config among the build outputs, config not checked"
+          elif grep -qx 'CONFIG_MQ_IOSCHED_ADIOS=y' "${CF[@]}" \
+               && grep -qx 'CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y' "${CF[@]}"; then
+            echo "CONFIG_MQ_IOSCHED_ADIOS=y and DEFAULT_ADIOS=y in the built .config"
+          else
+            echo "::error::ADIOS config not set in the built .config"; fail=1
+          fi
+
+          [ "$fail" = 0 ] && R='✅ identical' || R='❌ FAIL'
+          {
+            echo "| KMI | kernel | ADIOS | symvers | exports | adios_* syms | drift |"
+            echo "|---|---|---|---|---|---|---|"
+            echo "| $V | $GKI_KVER | $ADIOS_VER | $R | $nsym | $a1 | ${ADIOS_DRIFT:-none} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$fail"
