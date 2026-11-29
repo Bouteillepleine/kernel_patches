@@ -43,7 +43,7 @@ index 8d841f5f9..f34bd75ba 100644
  
 diff --git a/block/adios.c b/block/adios.c
 new file mode 100644
-index 0000000000000..4873f7002b811
+index 0000000000000..609a279596cb7
 --- /dev/null
 +++ b/block/adios.c
 @@ -0,0 +1,1790 @@
@@ -203,7 +203,7 @@ index 0000000000000..4873f7002b811
 +}
 +
 +/*
-+ * ->limit_depth() takes a depth in tags of the whole queue. Before 6.12
++ * ->limit_depth() takes a depth in tags of the whole queue. Before 6.12.43
 + * sbitmap counts it per word instead, and before 6.1 the callback runs
 + * before data->hctx is set; every hardware queue has the same depth, so
 + * the first one stands in.
@@ -211,7 +211,7 @@ index 0000000000000..4873f7002b811
 +static inline unsigned int adios_shallow(struct blk_mq_alloc_data *data,
 +					 unsigned int depth)
 +{
-+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 43)
 +#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
 +	struct blk_mq_hw_ctx *hctx = data->q->queue_hw_ctx[0];
 +#else
