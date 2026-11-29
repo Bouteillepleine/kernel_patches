@@ -80,6 +80,27 @@ jobs:
                                 s/(\bfunction\s+kleaf_internal_check_defconfig_minimized\s*\{)/$1\n  return 0;/g' "$u"
           done
           echo "gki_defconfig target lines present: $(grep -cE 'CONFIG_TCP_CONG_(ADVANCED|BBR3)=y' "$DEF")/2"
+          # lto=none drops the CFI exports (__cfi_slowpath_diag etc.) from ksymtab,
+          # which trips kleaf's strict symbol-list check on the stock tree. This job
+          # only proves BBRv3 compiles, so turn strict mode off, as the BORE job does.
+          # Dict form (define_common_kernels, up to 6.6) quotes the key,
+          # kwarg form (kernel_build, 6.12) does not.
+          for bz in $(grep -rlIE '"?kmi_symbol_list"?[[:space:]]*[=:]' --include='BUILD.bazel' . 2>/dev/null | grep -vE '/build/kernel/'); do
+            echo "  relaxing KMI strict mode in $bz"
+            sed -i -E 's/("?kmi_symbol_list_strict_mode"?[[:space:]]*[=:][[:space:]]*)True/\1False/g' "$bz"
+            sed -i -E 's/("kmi_symbol_list_add_only"[[:space:]]*:[[:space:]]*)True/\1False/g' "$bz"
+            if grep -qE '"kmi_symbol_list"[[:space:]]*:' "$bz" && ! grep -qE 'kmi_symbol_list_strict_mode' "$bz"; then
+              sed -i -E '/^[[:space:]]*"kmi_symbol_list"[[:space:]]*:/a\        "kmi_symbol_list_strict_mode": False,' "$bz"
+            fi
+            left=$(grep -cE 'kmi_symbol_list_strict_mode"?[[:space:]]*[=:][[:space:]]*True' "$bz" || true)
+            [ "$left" = 0 ] || { echo "::error::$left strict_mode=True left in $bz"; exit 1; }
+          done
+          # Legacy build.sh (android12-5.10) runs compare_to_symbol_list itself and
+          # tests -n, so the assignment has to be emptied in the config file.
+          for bc in $(grep -rlI 'KMI_SYMBOL_LIST_STRICT_MODE' --include='build.config*' . 2>/dev/null); do
+            sed -i -E 's/^[[:space:]]*KMI_SYMBOL_LIST_STRICT_MODE=.*/KMI_SYMBOL_LIST_STRICT_MODE=/' "$bc"
+            echo "  disabled KMI strict mode in $bc"
+          done
 
       - name: Build //common:kernel_aarch64 (or build.sh)
         run: |
