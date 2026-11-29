@@ -7,6 +7,9 @@ name: 🧩 GKI KMI-verify ADIOS patch
 # from types (genksyms up to 6.6, gendwarfksyms on 6.12), so the lto=none the
 # runner needs does not move them.
 #
+# android13-5.10 is left out: no builder targets it, and the 5.10 patch is written
+# for android12-5.10's non-const list_sort comparator, which android13-5.10 changed.
+#
 # workflow_dispatch only works once this file is on the default branch, so pushes
 # to any other branch that touch the ADIOS patches run it too.
 
@@ -16,7 +19,7 @@ on:
       versions:
         description: 'comma-separated android<A>-<K> KMI branches'
         required: true
-        default: 'android12-5.10,android13-5.10,android13-5.15,android14-5.15,android14-6.1,android15-6.6,android16-6.12'
+        default: 'android12-5.10,android13-5.15,android14-5.15,android14-6.1,android15-6.6,android16-6.12'
   push:
     branches-ignore: [main]
     paths:
@@ -31,7 +34,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ALL_KMI: 'android12-5.10,android13-5.10,android13-5.15,android14-5.15,android14-6.1,android15-6.6,android16-6.12'
+  ALL_KMI: 'android12-5.10,android13-5.15,android14-5.15,android14-6.1,android15-6.6,android16-6.12'
 
 jobs:
   matrix:
