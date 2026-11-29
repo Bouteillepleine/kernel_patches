@@ -858,7 +858,7 @@ index 000000000..f0d7f4aac
 +	if (op_is_sync(opf) && !op_is_write(opf))
 +		return;
 +
-+	data->shallow_depth = to_word_depth(data->hctx, ad->async_depth);
++	data->shallow_depth = to_word_depth(data->q->queue_hw_ctx[0], ad->async_depth);
 +}
 +
 +// The number of requests in the queue was notified from the block layer
