@@ -55,7 +55,18 @@ jobs:
           cd gki
           RAW="https://raw.githubusercontent.com/Bouteillepleine/kernel_patches/main/common/bbrv3"
           curl -fsSL "$RAW/0001-net-tcp-backport-BBRv3-to-$V.patch" -o /tmp/bbr3.patch
-          ( cd common && git apply --index /tmp/bbr3.patch )
+          # Same two tiers as the builders' apply_bbr3_patch(): exact first, then
+          # fuzz 3 with a warning, so stock-GKI drift they absorb doesn't fail here.
+          if ( cd common && patch -p1 --dry-run -F 0 < /tmp/bbr3.patch >/dev/null 2>&1 ); then
+            ( cd common && patch -p1 -F 0 < /tmp/bbr3.patch )
+          elif ( cd common && patch -p1 --dry-run --ignore-whitespace -F 3 < /tmp/bbr3.patch >/dev/null 2>&1 ); then
+            echo "::warning::BBRv3 patch needs fuzz against common-$V, applying with -F 3"
+            ( cd common && patch -p1 --ignore-whitespace -F 3 < /tmp/bbr3.patch )
+          else
+            echo "::error::BBRv3 patch does not apply to common-$V"
+            ( cd common && patch -p1 --dry-run --ignore-whitespace -F 3 < /tmp/bbr3.patch 2>&1 | tail -40 ) || true
+            exit 1
+          fi
           # BBR3 lives inside `if TCP_CONG_ADVANCED` (default n, and NOT set in
           # older gki_defconfigs — 5.10/5.15/6.1). Enable the block AND BBR3 in
           # gki_defconfig, then neuter GKI's defconfig-canonicalization check
