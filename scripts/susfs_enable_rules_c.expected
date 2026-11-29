@@ -1,5 +1,5 @@
 diff --git a/kernel/selinux/rules.c b/kernel/selinux/rules.c
-index 587f9306..2595940b 100644
+index fe4cfd6b..090c9c12 100644
 --- a/kernel/selinux/rules.c
 +++ b/kernel/selinux/rules.c
 @@ -27,17 +27,17 @@ extern int avc_ss_reset(u32 seqno);
@@ -38,7 +38,7 @@ index 587f9306..2595940b 100644
      ksu_type(db, KERNEL_SU_DOMAIN, "domain");
      ksu_permissive(db, KERNEL_SU_DOMAIN);
      ksu_typeattribute(db, KERNEL_SU_DOMAIN, "mlstrustedsubject");
-@@ -164,7 +160,9 @@ void apply_kernelsu_rules()
+@@ -167,7 +163,9 @@ void apply_kernelsu_rules()
      synchronize_rcu();
      ksu_destroy_sepolicy(old_pol);
  
@@ -49,7 +49,7 @@ index 587f9306..2595940b 100644
  out_unlock:
      mutex_unlock(&selinux_state.policy_mutex);
  }
-@@ -519,15 +517,11 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+@@ -522,15 +520,11 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
          cmd_index++;
      }
  
