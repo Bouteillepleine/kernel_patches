@@ -29,13 +29,15 @@
 #   patches_ref  main
 # rules.c re-captured from run 44997845922 (KSU 32e25d58fc1a187e1abe7278904c31571235fc83,
 # dev moved it 3 lines; fix_rules.c.patch applied, build green).
+# selinux_hide.c + dispatch.c re-captured from run 46235876573 (KSU 448405a12cf4a9c555b6186a9a29bb74b0005c9a,
+# susfs 936738f, builder 5fadbf33; all 8 fix patches applied, build green).
 # Refresh from the block the builder prints on mismatch -- never from upstream.
 67a7fd6192ad6b293c3d59a8cf0989281f82abdf06e0bc9391938cacca417dda  kernel/Kbuild
 9479d53a5e1e7f66680682c3db2152f661dbec11f75b90279897c850c40a1f6c  kernel/core/init.c
 84d6add16c11d4906a51a92c95055a65f2cc801f99ed1b0a9c2667b61f25b439  kernel/feature/kernel_umount.c
-30de2610ada01233cd9ab4521716416951be623e710863e8c9bdcbd9e6e69dfb  kernel/feature/selinux_hide.c
+80cc400041b58f6aa70942b9be552e96545a0af152e09128f9c084daa35c84f1  kernel/feature/selinux_hide.c
 64e62654643e3d3e73e0fcb1849aa3f2bf33728624347293491ec4b16e9fbab4  kernel/feature/sucompat.c
 df977f1ac5d26c61dbdec70d46967ff25e7f8b55c0a62aede7b8a90a0d2b1336  kernel/hook/setuid_hook.c
 998a5c231363f38bfd2f85be029b27169dc1a299af249ca89b80620c9ccc349a  kernel/selinux/rules.c
-6cfefc9a8b739a5fd954e564b1ce21b9dae31fbbfc595f65aa9bfee2e0c3ae8b  kernel/supercall/dispatch.c
+649693c8ec946a163e280051b14399f340ea5b3541b574a379e3dbd22c9447a3  kernel/supercall/dispatch.c
 056e1c276b06570dfebb254cfca9df3d077bb3f1ca79f4986e40d12b47a66c0c  kernel/supercall/supercall.c
