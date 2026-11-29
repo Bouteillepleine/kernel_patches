@@ -2,3 +2,4 @@
 # SUSFS_VERSION does not move when susfs regenerates that patch, so the sum is
 # the key; see the selector in .github/actions/build-kernel/action.yml.
 601de796e5e63d4a87808e5199738c6623c4190004baafa904338b5d837b2837  # susfs 9b0b13f, 2026-11-15: selinux_hide reduced to a shell, hooks moved kernel-side
+d8bf50f1ca080c041d930a3d37ecbc2a7d4fff379958916c13c0c61aa4a67924  # susfs 936738f/27dd26e/795ea7a, 2026-11-28: KernelSU sync, rules.c line numbers only
