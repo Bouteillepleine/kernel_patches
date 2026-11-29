@@ -6,9 +6,9 @@ Subject: [PATCH] 6.12.44-adios-v4.0.0-rc1
 ---
  block/Kconfig.iosched |   19 +
  block/Makefile        |    1 +
- block/adios.c         | 1685 +++++++++++++++++++++++++++++++++++++++++
+ block/adios.c         | 1790 +++++++++++++++++++++++++++++++++++++++++
  block/elevator.c      |    5 +
- 4 files changed, 1710 insertions(+)
+ 4 files changed, 1815 insertions(+)
  create mode 100644 block/adios.c
 
 diff --git a/block/Kconfig.iosched b/block/Kconfig.iosched
@@ -55,10 +55,10 @@ index ddfd21c1a9..ebe14e94d1 100644
  
 diff --git a/block/adios.c b/block/adios.c
 new file mode 100644
-index 0000000000..06cd5348ed
+index 0000000000000..4873f7002b811
 --- /dev/null
 +++ b/block/adios.c
-@@ -0,0 +1,1685 @@
+@@ -0,0 +1,1790 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Adaptive Deadline I/O Scheduler (ADIOS), version 4
@@ -116,9 +116,15 @@ index 0000000000..06cd5348ed
 +#include <linux/timer.h>
 +#include <linux/version.h>
 +
++#if __has_include("elevator.h")
 +#include "elevator.h"
++#else
++#include <linux/elevator.h>
++#endif
 +#include "blk.h"
++#if __has_include("blk-cgroup.h")
 +#include "blk-cgroup.h"
++#endif
 +#include "blk-mq.h"
 +#include "blk-mq-sched.h"
 +
@@ -138,6 +144,99 @@ index 0000000000..06cd5348ed
 + *           blk_mq_set_min_shallow_depth()
 + *   7.0     request_queue::async_depth
 + */
++/*
++ * Android 5.10 to 6.6 kernels, which this file is also built for. Android
++ * backports some of these, so a macro is tested directly where there is one.
++ */
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
++typedef unsigned int blk_opf_t;
++#endif
++
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0)
++typedef bool blk_insert_t;
++#define BLK_MQ_INSERT_AT_HEAD	true
++#endif
++
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 2, 0)
++#define timer_shutdown_sync(timer)	del_timer_sync(timer)
++#endif
++
++/* Before 5.17 accounting, once on, stays on: blk-stat never turns it off. */
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 17, 0)
++#define blk_stat_disable_accounting(q)	do { } while (0)
++#endif
++
++#ifndef IOPRIO_PRIO_LEVEL
++#define IOPRIO_PRIO_LEVEL(ioprio)	(IOPRIO_PRIO_DATA(ioprio) & 0x7)
++#endif
++#ifndef IOPRIO_NR_LEVELS
++#define IOPRIO_NR_LEVELS	8
++#endif
++#ifndef IOPRIO_BE_NORM
++#define IOPRIO_BE_NORM		4
++#endif
++
++/* Before 5.13 the merged-away request is freed inside the call. */
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 13, 0)
++#define adios_try_insert_merge(q, rq, free) \
++	blk_mq_sched_try_insert_merge(q, rq)
++
++static inline void blk_mq_free_requests(struct list_head *list)
++{
++	while (!list_empty(list)) {
++		struct request *rq =
++			list_first_entry(list, struct request, queuelist);
++
++		list_del_init(&rq->queuelist);
++		blk_mq_free_request(rq);
++	}
++}
++#else
++#define adios_try_insert_merge(q, rq, free) \
++	blk_mq_sched_try_insert_merge(q, rq, free)
++#endif
++
++static inline struct sbitmap_queue *adios_sched_bt(struct blk_mq_hw_ctx *hctx)
++{
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
++	return hctx->sched_tags->bitmap_tags;
++#else
++	return &hctx->sched_tags->bitmap_tags;
++#endif
++}
++
++static inline bool adios_queue_rotational(struct request_queue *q)
++{
++#ifdef BLK_FEAT_ROTATIONAL
++	return q->limits.features & BLK_FEAT_ROTATIONAL;
++#else
++	return !blk_queue_nonrot(q);
++#endif
++}
++
++/*
++ * ->limit_depth() takes a depth in tags of the whole queue. Before 6.12
++ * sbitmap counts it per word instead, and before 6.1 the callback runs
++ * before data->hctx is set; every hardware queue has the same depth, so
++ * the first one stands in.
++ */
++static inline unsigned int adios_shallow(struct blk_mq_alloc_data *data,
++					 unsigned int depth)
++{
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 0)
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
++	struct blk_mq_hw_ctx *hctx = data->q->queue_hw_ctx[0];
++#else
++	struct blk_mq_hw_ctx *hctx = data->hctx;
++#endif
++	unsigned int nr = data->q->nr_requests;
++
++	return ((depth << adios_sched_bt(hctx)->sb.shift) + nr - 1) / nr;
++#else
++	return depth;
++#endif
++}
++
 +#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 13, 0)
 +static inline void hrtimer_setup(struct hrtimer *timer,
 +				 enum hrtimer_restart (*function)(struct hrtimer *),
@@ -161,7 +260,7 @@ index 0000000000..06cd5348ed
 +	unsigned long i;
 +
 +	queue_for_each_hw_ctx(q, hctx, i)
-+		sbitmap_queue_min_shallow_depth(&hctx->sched_tags->bitmap_tags,
++		sbitmap_queue_min_shallow_depth(adios_sched_bt(hctx),
 +						depth);
 +}
 +#endif
@@ -462,7 +561,11 @@ index 0000000000..06cd5348ed
 +
 +static inline struct cgroup_subsys_state *adios_bio_css(struct bio *bio)
 +{
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
 +	return bio_blkcg_css(bio);
++#else
++	return bio->bi_blkg ? &bio->bi_blkg->blkcg->css : NULL;
++#endif
 +}
 +
 +static struct blkcg_policy_data *adios_cpd_alloc(gfp_t gfp)
@@ -1171,9 +1274,9 @@ index 0000000000..06cd5348ed
 +	if (cls == ADIOS_IDLE && others)
 +		part >>= 3;
 +	if (READ_ONCE(f->queued) >= max(part, 1U))
-+		data->shallow_depth = 1;
++		data->shallow_depth = adios_shallow(data, 1);
 +	else if (!(op_is_sync(opf) && !op_is_write(opf)))
-+		data->shallow_depth = ad->async_depth;
++		data->shallow_depth = adios_shallow(data, ad->async_depth);
 +}
 +
 +/* Everything but synchronous reads stops a quarter short of the tags. */
@@ -1268,7 +1371,7 @@ index 0000000000..06cd5348ed
 +			list_add_tail(&rq->queuelist, &ad->head);
 +			continue;
 +		}
-+		if (blk_mq_sched_try_insert_merge(q, rq, &free))
++		if (adios_try_insert_merge(q, rq, &free))
 +			continue;
 +
 +		adios_predict(ad, rq, false);
@@ -1487,7 +1590,7 @@ index 0000000000..06cd5348ed
 +	}
 +
 +	ad->q = q;
-+	ad->rotational = !!(q->limits.features & BLK_FEAT_ROTATIONAL);
++	ad->rotational = adios_queue_rotational(q);
 +	ad->window = adios_window_default[ad->rotational];
 +	ad->read_priority = ADIOS_READ_PRIORITY;
 +	ad->read_charge = adios_prio_to_wmult[ADIOS_READ_PRIORITY + 20];
@@ -1497,8 +1600,10 @@ index 0000000000..06cd5348ed
 +		      HRTIMER_MODE_REL);
 +	timer_setup(&ad->fit_timer, adios_fit_timer, 0);
 +
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
 +	/* One dispatcher for the whole queue, not one per hardware queue. */
 +	blk_queue_flag_set(QUEUE_FLAG_SQ_SCHED, q);
++#endif
 +	blk_stat_enable_accounting(q);
 +
 +	eq->elevator_data = ad;
