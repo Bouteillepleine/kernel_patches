@@ -129,13 +129,17 @@ jobs:
           # lto=none drops the CFI exports from ksymtab, which trips kleaf's strict
           # symbol-list check on the stock tree too. The symvers gate below is the
           # KMI check here, so turn strict mode off the same way the BORE job does.
-          for bz in $(grep -rlIE '"kmi_symbol_list"[[:space:]]*:' --include='BUILD.bazel' . 2>/dev/null | grep -vE '/build/kernel/'); do
+          # Dict form (define_common_kernels, up to 6.6) quotes the key,
+          # kwarg form (kernel_build, 6.12) does not.
+          for bz in $(grep -rlIE '"?kmi_symbol_list"?[[:space:]]*[=:]' --include='BUILD.bazel' . 2>/dev/null | grep -vE '/build/kernel/'); do
             echo "  relaxing KMI strict mode in $bz"
-            sed -i -E 's/kmi_symbol_list_strict_mode([[:space:]]*[=:][[:space:]]*)True/kmi_symbol_list_strict_mode\1False/g' "$bz"
+            sed -i -E 's/("?kmi_symbol_list_strict_mode"?[[:space:]]*[=:][[:space:]]*)True/\1False/g' "$bz"
             sed -i -E 's/("kmi_symbol_list_add_only"[[:space:]]*:[[:space:]]*)True/\1False/g' "$bz"
-            if ! grep -qE 'kmi_symbol_list_strict_mode' "$bz"; then
+            if grep -qE '"kmi_symbol_list"[[:space:]]*:' "$bz" && ! grep -qE 'kmi_symbol_list_strict_mode' "$bz"; then
               sed -i -E '/^[[:space:]]*"kmi_symbol_list"[[:space:]]*:/a\        "kmi_symbol_list_strict_mode": False,' "$bz"
             fi
+            left=$(grep -cE 'kmi_symbol_list_strict_mode"?[[:space:]]*[=:][[:space:]]*True' "$bz" || true)
+            [ "$left" = 0 ] || { echo "::error::$left strict_mode=True left in $bz"; exit 1; }
           done
           for bc in $(grep -rlI 'KMI_SYMBOL_LIST_STRICT_MODE' --include='build.config*' . 2>/dev/null); do
             sed -i -E 's/^[[:space:]]*KMI_SYMBOL_LIST_STRICT_MODE=.*/KMI_SYMBOL_LIST_STRICT_MODE=/' "$bc"
