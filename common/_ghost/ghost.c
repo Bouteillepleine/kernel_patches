@@ -6,6 +6,7 @@
 #include <linux/dcache.h>
 #include <linux/mount.h>
 #include <linux/cred.h>
+#include <linux/sched.h>
 #include <linux/uidgid.h>
 #include <linux/user_namespace.h>
 #include <linux/percpu.h>
@@ -189,6 +190,14 @@ bool ghost_uid_task_hidden(u32 uid)
 	if (ghost_appid(uid) == ghost_appid(caller))
 		return false;
 	return ghost_uid_hidden(caller);
+}
+
+/* TracerPid: a root tracer reads as none to a caller we hide from. Caller holds RCU. */
+bool ghost_tracer_hidden(struct task_struct *tracer)
+{
+	if (!uid_eq(__task_cred(tracer)->uid, GLOBAL_ROOT_UID))
+		return false;
+	return ghost_uid_hidden(from_kuid(&init_user_ns, current_uid()));
 }
 
 static struct hlist_head *ghost_bucket(u32 hash)

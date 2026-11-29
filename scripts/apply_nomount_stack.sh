@@ -1074,6 +1074,8 @@ verify_ghost() {
         "_ghost: the task-visibility guard is not inside setpriority() -- PRIO_USER still reports a concealed uid as owning tasks, which contradicts every /proc surface that says it owns none"
     infn "$d/kernel/sys.c" '^SYSCALL_DEFINE2\(getpriority' 'ghost_uid_task_hidden(from_kuid' \
         "_ghost: the task-visibility guard is not inside getpriority() -- this is the arm a detector actually reads, and it skipped silently on 5.10 and 5.15 for as long as it was applied with apply_optional"
+    infn "$d/fs/proc/array.c" '^static inline void task_state' 'ghost_tracer_hidden(tracer)' \
+        "_ghost: the TracerPid guard is not inside task_state() -- a hidden caller reads init's root tracer through crash_dump's /proc/<tid>/status parse"
     # Deferred past SUSFS, so the PRE-SUSFS verify cannot assert it yet. The
     # post-SUSFS one can and must; assert-config refuses to end a build that
     # never reached it, which is what stops the deferral becoming a skip.
@@ -1662,6 +1664,8 @@ do_ghost() {
     # app), not a reasoned one.
     apply_first_of ghost-getpriority "$REQ_GETPRIO" \
         "$GH/ghost_getpriority.patch" "$GH/ghost_getpriority_5_10.patch"
+    # TracerPid of a root-traced task reads 0 to a hidden caller (DD's crash_dump probe on init).
+    apply_or_die "$GH/ghost_tracerpid.patch"
     # The abstract-socket guard. A hidden @name answers -ECONNREFUSED, which is
     # what an app already gets when nothing is listening, so a service that is
     # spoofed as stopped cannot be caught still holding its control socket.
