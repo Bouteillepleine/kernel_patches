@@ -1,14 +1,14 @@
 --- a/security/selinux/ss/services.c
 +++ b/security/selinux/ss/services.c
-@@ -1200,6 +1200,78 @@
+@@ -1200,6 +1200,79 @@
  
  	context_struct_compute_av(policydb, scontext, tcontext, tclass, avd,
  				  NULL);
 +
 +	/* DirtySepolicy-style probes ask this interface about edges whose two
 +	 * ends are both stock AOSP types, so sel_ctx_hidden() in selinuxfs.c
-+	 * never sees them. Three are reachable from an app on CPH2745 and all
-+	 * three are ours, granted by the sepolicy.rule files the module loader
++	 * never sees them. Four are reachable from an app on CPH2745 and all
++	 * four are ours, granted by the sepolicy.rule files the module loader
 +	 * and ReZygisk install - the first so LSPosed can hook system_server.
 +	 * Duck Detector reads them back and raises a DirtySepolicy anomaly,
 +	 * which is the whole finding.
@@ -44,9 +44,10 @@
 +	    scontext->type && scontext->type <= policydb->p_types.nprim &&
 +	    tcontext->type && tcontext->type <= policydb->p_types.nprim) {
 +		static const char *const dirty_edges[][4] = {
-+			{ "system_server", "system_server", "process", "execmem" },
-+			{ "zygote",        "adb_data_file", "dir",     "search"  },
-+			{ "system_server", "apk_data_file", "file",    "execute" },
++			{ "system_server", "system_server",   "process", "execmem" },
++			{ "zygote",        "adb_data_file",   "dir",     "search"  },
++			{ "system_server", "apk_data_file",   "file",    "execute" },
++			{ "zygote",        "system_lib_file", "file",    "execmod" },
 +		};
 +		const char *cls, *stype, *ttype;
 +		unsigned int i;
