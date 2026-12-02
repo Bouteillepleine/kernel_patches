@@ -11,6 +11,9 @@ import argparse, re, sys, pathlib
 
 FAIR = pathlib.Path("kernel/sched/fair.c")
 BORE = pathlib.Path("kernel/sched/bore.c")
+SCHED_H = pathlib.Path("include/linux/sched.h")
+BORE_H = pathlib.Path("include/linux/sched/bore.h")
+SLOT = 8
 
 GUARD_BODY = """ {
 #ifdef CONFIG_SCHED_BORE
@@ -120,13 +123,30 @@ def dormant(text):
         out = out.replace(old, new, 1); notes.append(f"{what} -> dormant")
     return out, "; ".join(notes)
 
+def kabi_slot():
+    """p_bore() casts task_struct.__kabi_reserved8, which still compiles after ACK
+    puts a field there (slot 3 went to user_dumpable in 2026-09). Require a plain
+    reserve, exactly once."""
+    if f"__kabi_reserved{SLOT})" not in BORE_H.read_text(encoding="utf-8"):
+        fail(f"{BORE_H}: p_bore() is not on slot {SLOT} - stale bore_6.12.patch")
+    m = re.search(r"^struct task_struct \{\n(.*?)^\};", SCHED_H.read_text(encoding="utf-8"), re.S | re.M)
+    if not m:
+        fail(f"struct task_struct not found in {SCHED_H}")
+    body = m.group(1)
+    plain = re.findall(rf"^[ \t]*ANDROID_KABI_RESERVE\({SLOT}\);[ \t]*$", body, re.M)
+    used = re.findall(rf"ANDROID_KABI_USE2?\(\s*{SLOT}\s*,", body)
+    if len(plain) != 1 or used:
+        fail(f"task_struct slot {SLOT}: {len(plain)} plain reserve(s), {len(used)} use(s) - not free")
+    return f"slot {SLOT} free"
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dormant", action="store_true")
     a = ap.parse_args()
-    for f in (FAIR, BORE):
+    for f in (FAIR, BORE, SCHED_H, BORE_H):
         if not f.is_file():
             fail(f"{f} not found - run from the kernel source root")
+    print(f"bore-surgery: task_struct kabi:  {kabi_slot()}")
 
     t = FAIR.read_text(encoding="utf-8")
     t, s1 = protect_slice(t)
