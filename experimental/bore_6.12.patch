@@ -43,9 +43,9 @@ index 0000000..02f6fc3
 +	struct bore_bc	group;
 +};
 +
-+/* task_struct is left stock: the context hangs off KABI reserve slot 3.
-+ * Slots 1 and 2 are already consumed on android16-6.12.58 and later. */
-+#define p_bore(p) (*(struct bore_ctx **)&(p)->__kabi_reserved3)
++/* task_struct is left stock: the context hangs off KABI reserve slot 8.
++ * Slots 1-3 are taken by android16-6.12-2026-09; bore_612_surgery.py checks 8. */
++#define p_bore(p) (*(struct bore_ctx **)&(p)->__kabi_reserved8)
 +
 +extern void sched_bore_free(struct task_struct *p);
 +
