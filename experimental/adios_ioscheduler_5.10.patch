@@ -46,7 +46,7 @@ new file mode 100644
 index 0000000000000..609a279596cb7
 --- /dev/null
 +++ b/block/adios.c
-@@ -0,0 +1,1790 @@
+@@ -0,0 +1,1795 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Adaptive Deadline I/O Scheduler (ADIOS), version 4
@@ -1486,6 +1486,11 @@ index 0000000000000..609a279596cb7
 +	unsigned long flags;
 +	u64 since;
 +
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
++	/* Before 6.0 this runs for flushes too, which ADIOS never prepared. */
++	if (!(rq->rq_flags & RQF_ELVPRIV))
++		return;
++#endif
 +	if (!(adios_rq(rq)->flags & ADIOS_RQ_FLIGHT))
 +		return;
 +
