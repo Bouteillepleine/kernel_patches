@@ -9,7 +9,15 @@ diff --git a/kernel/core/init.c b/kernel/core/init.c
  
  #include "policy/allowlist.h"
  #include "policy/app_profile.h"
-@@ -18,7 +19,6 @@
+@@ -13,15 +14,11 @@
+ #include "manager/manager_observer.h"
+ #include "manager/throne_tracker.h"
+-#include "hook/syscall_event_bridge.h"
+-#include "hook/syscall_hook_manager.h"
+-#include "hook/lsm_hook.h"
+ #include "runtime/ksud.h"
+ #include "runtime/ksud_boot.h"
+ #include "supercall/supercall.h"
  #include "ksu.h"
  #include "infra/file_wrapper.h"
  #include "selinux/selinux.h"
@@ -84,7 +92,7 @@ diff --git a/kernel/core/init.c b/kernel/core/init.c
  	if (allow_shell) {
  		pr_alert("shell is allowed at init!");
  	}
-@@ -149,85 +118,49 @@
+@@ -149,86 +118,49 @@
  		return ret;
  	}
  
@@ -124,6 +132,7 @@ diff --git a/kernel/core/init.c b/kernel/core/init.c
 +	ksu_setuid_hook_init();
 +	ksu_avc_spoof_init();
  
+-		ksu_stop_ksud_execve_hook();
 -		ksu_syscall_hook_manager_init();
 -
 -		ksu_throne_tracker_init();
@@ -187,7 +196,7 @@ diff --git a/kernel/core/init.c b/kernel/core/init.c
  
  	// Wait for any in-flight RCU readers (e.g. handler traversing allow_list)
  	synchronize_rcu();
-@@ -240,11 +173,15 @@
+@@ -241,11 +173,15 @@
  	ksu_allowlist_exit();
  
  	ksu_shell_su_adb_only_exit();
