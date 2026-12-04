@@ -96,8 +96,15 @@ jobs:
 
           SUSVER="$(grep '#define SUSFS_VERSION' "$SUSFS_KP/include/linux/susfs.h" | awk -F'"' '{print $2}')"
           [ -n "$SUSVER" ] || { echo "::error::could not read SUSFS_VERSION"; exit 1; }
-          FIXDIR="$FIX_BASE/$SUSVER"
-          echo "KernelSU-Next @ $KSU_SHA   SUSFS $SUSVER   fix set: next/susfs_fix_patches/$SUSVER"
+          # same selector as the builders: a set declaring the enable patch's sha256 wins
+          ENABLE_SHA="$(sha256sum "$SUSFS_KP/KernelSU/10_enable_susfs_for_ksu.patch" | cut -d' ' -f1)"
+          FIXSET="$SUSVER"
+          for cand in $(ls -1 "$FIX_BASE" | sort -rV); do
+            [ -f "$FIX_BASE/$cand/enable_patch.sha256" ] || continue
+            awk '{print $1}' "$FIX_BASE/$cand/enable_patch.sha256" | grep -qxF "$ENABLE_SHA" && { FIXSET="$cand"; break; }
+          done
+          FIXDIR="$FIX_BASE/$FIXSET"
+          echo "KernelSU-Next @ $KSU_SHA   SUSFS $SUSVER   enable $ENABLE_SHA   fix set: next/susfs_fix_patches/$FIXSET"
           [ -d "$FIXDIR" ] || { echo "::error::no fix set for SUSFS $SUSVER (present: $(ls "$FIX_BASE" | tr '\n' ' '))"; exit 1; }
 
           cd "$RUNNER_TEMP/ksu"
@@ -113,7 +120,7 @@ jobs:
             base="$(basename "$rej" .rej)"
             fix="$FIXDIR/fix_$base.patch"
             if [ ! -f "$fix" ]; then
-              echo "::error::$base was rejected and fix_$base.patch is not in the $SUSVER fix set."
+              echo "::error::$base was rejected and fix_$base.patch is not in the $FIXSET fix set."
               echo "::error::That is what the builders apply, so every target would fail here."
               cat "$rej"
               exit 1
