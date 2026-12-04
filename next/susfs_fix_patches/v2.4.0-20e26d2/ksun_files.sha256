@@ -1,0 +1,45 @@
+# sha256 of the KernelSU-Next files this fix set patches, taken AT THE POINT
+# THE BUILDER CHECKS THEM -- after the NoMount _hook/cloak stack and the
+# apk-scan fix, immediately before 10_enable_susfs_for_ksu.patch.
+#
+# NOT a pristine 'git clone'. Baselining from upstream makes the check warn on
+# EVERY build (kernel/Kbuild and feature/selinux_hide.c are rewritten by the
+# NoMount stack via git apply, which prints no 'patching file' line), and a
+# warning that always fires is worse than no warning. This is also the correct
+# key: what decides whether the fix patches apply is the tree the enable patch
+# actually sees.
+#
+# The set is keyed on the susfs enable patch (enable_patch.sha256); this is the
+# second key. A mismatch is a WARNING -- it only matters if the matching fix
+# patch then fails, and the builder quotes it back there by name.
+#
+# RE-CAPTURED 2026-11-16 after kernel_patches@833de46. The first capture
+# (run 43750141986) predated c08306e/833de46, which moved the setprocattr probe
+# from before 10_enable_susfs_for_ksu.patch to after it -- so the old
+# selinux_hide.c sum was of a file that still carried the +57-line probe and
+# warned on every build with no upstream move behind it. The enable patch now
+# reduces selinux_hide.c cleanly: 8 rejects, not 9, and fix_selinux_hide.c.patch
+# goes unused on this pair.
+#
+# captured from run 43922322163 (builder ce9bb516), all 8 fix patches applied,
+# build green:
+#   KSU          7ccf61479621f240c0d968ef46f1b167b6ceb500 (dev)
+#   susfs        9b0b13f069673b9b07b713a5c66977de4d62b175 (gki-android16-6.12, v2.4.0)
+#   nomount_ref  main @ 6e5560dcbd494b23d5f118a1326d304429e792ae (NMVER 1.36.0)
+#   patches_ref  main
+# rules.c re-captured from run 44997845922 (KSU 32e25d58fc1a187e1abe7278904c31571235fc83,
+# dev moved it 3 lines; fix_rules.c.patch applied, build green).
+# selinux_hide.c + dispatch.c re-captured from run 46235876573 (KSU 448405a12cf4a9c555b6186a9a29bb74b0005c9a,
+# susfs 936738f, builder 5fadbf33; all 8 fix patches applied, build green).
+# init.c re-captured from run 47072397219 (KSU 4db69eacf2c1993662997a6cdacd59c16ae9f56c,
+# upstream added ksu_stop_ksud_execve_hook; fix_init.c.patch refreshed).
+# Refresh from the block the builder prints on mismatch -- never from upstream.
+67a7fd6192ad6b293c3d59a8cf0989281f82abdf06e0bc9391938cacca417dda  kernel/Kbuild
+1f3c62bb57feb89067992022e0783a4fb4e050af1e6a4dfa1996118fa1a340a8  kernel/core/init.c
+84d6add16c11d4906a51a92c95055a65f2cc801f99ed1b0a9c2667b61f25b439  kernel/feature/kernel_umount.c
+80cc400041b58f6aa70942b9be552e96545a0af152e09128f9c084daa35c84f1  kernel/feature/selinux_hide.c
+64e62654643e3d3e73e0fcb1849aa3f2bf33728624347293491ec4b16e9fbab4  kernel/feature/sucompat.c
+df977f1ac5d26c61dbdec70d46967ff25e7f8b55c0a62aede7b8a90a0d2b1336  kernel/hook/setuid_hook.c
+998a5c231363f38bfd2f85be029b27169dc1a299af249ca89b80620c9ccc349a  kernel/selinux/rules.c
+649693c8ec946a163e280051b14399f340ea5b3541b574a379e3dbd22c9447a3  kernel/supercall/dispatch.c
+056e1c276b06570dfebb254cfca9df3d077bb3f1ca79f4986e40d12b47a66c0c  kernel/supercall/supercall.c
