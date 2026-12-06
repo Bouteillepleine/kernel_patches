@@ -438,6 +438,45 @@ REPAIRS = [
      guard_rollup_case4),
 ]
 
+# susfs eb82180 (2026-12-05) loops over ksu_susfs_prefixes in scripts/kallsyms.c
+# is_ignored_symbol() with a `p` that only 5.10-6.1 declare there; on 6.6/6.12
+# HOSTCC scripts/kallsyms dies on an undeclared identifier. The loop declares
+# its own `p` when neither the tree nor the patch does, so this stands down the
+# day upstream adds the declaration.
+KALLSYMS_LOOP = 'for (p = ksu_susfs_prefixes; *p; p++)'
+KALLSYMS_P_RE = re.compile(r'\bconst\s+char\s*\*\s*(?:const\s+)?\*\s*p\s*[;=]')
+
+
+def declare_kallsyms_p(sections, tree):
+    path = tree + '/scripts/kallsyms.c'
+    try:
+        s = read(path)
+    except IOError:
+        return None
+    span = function_span(s, 'is_ignored_symbol')
+    if span is None or KALLSYMS_P_RE.search(s[span[0]:span[1]]):
+        return None
+    secs = [sec for sec in sections if sec[1] == 'scripts/kallsyms.c']
+    if any(KALLSYMS_P_RE.search(added(h)) for sec in secs for h in sec[2]):
+        return None
+    fixed = KALLSYMS_LOOP.replace('for (p', 'for (const char * const *p', 1)
+    n = 0
+    for sec in secs:
+        for h in sec[2]:
+            for i, l in enumerate(h):
+                if l.startswith('+') and KALLSYMS_LOOP in l:
+                    h[i] = l.replace(KALLSYMS_LOOP, fixed)
+                    n += 1
+    # A reject re-applied by the walk is already in the tree, not the patch.
+    body = s[span[0]:span[1]]
+    if KALLSYMS_LOOP in body:
+        write(path, s[:span[0]] + body.replace(KALLSYMS_LOOP, fixed) + s[span[1]:])
+        n += 1
+    if not n:
+        return None
+    return 'scripts/kallsyms.c: is_ignored_symbol() declares no p; the ksu_susfs_prefixes loop now does'
+
+
 WINDOW = 80
 
 
@@ -638,6 +677,9 @@ def main():
         note = fn(tree)
         if note is not None and note != 'already present':
             repaired.append(note)
+    note = declare_kallsyms_p(sections, tree)
+    if note is not None:
+        repaired.append(note)
 
     for line in done:
         print('   reconciled: ' + line)
