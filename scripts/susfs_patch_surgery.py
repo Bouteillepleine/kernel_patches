@@ -280,6 +280,47 @@ def insert_map_files_readdir_skip(tree):
     return 'inserted the sus_map skip in proc_map_files_readdir()'
 
 
+# android16-6.12-2026-09 (6.12.92) backported the per-VMA-lock reader and susfs
+# regenerated its patch against it: guard and label are separate hunks, the
+# guard right after the loop's IS_ERR() check. pathhide's guard sits directly
+# below that check, so only the guard hunk rejects -- each rule places only what
+# its own hunk adds. (index of the IS_ERR block's `}`, of the
+# `last_vma_end = vma->vm_end;` the label goes above), or None.
+def rollup_lockctx(lines):
+    heads = [i for i, l in enumerate(lines) if l == '\twhile (vma) {']
+    if len(heads) != 1 or lines[heads[0] + 1] != '\t\tif (IS_ERR(vma)) {':
+        return None
+    h = heads[0]
+    e = next((i for i in range(h + 2, min(h + 8, len(lines))) if lines[i] == '\t\t}'), None)
+    if e is None:
+        return None
+    g = next((i for i in range(e + 1, min(e + 40, len(lines)))
+              if re.match(r'^\t+smap_gather_stats\(priv, vma, &mss\);$', lines[i])), None)
+    if g is None:
+        return None
+    t = next((i for i in range(g + 1, min(g + 6, len(lines)))
+              if lines[i] == '\t\tlast_vma_end = vma->vm_end;'), None)
+    return (e, t) if t is not None else None
+
+
+def insert_rollup_label(tree):
+    path = tree + '/fs/proc/task_mmu.c'
+    s = read(path)
+    span = function_span(s, 'show_smaps_rollup')
+    if not span:
+        return None
+    a, b = span
+    lines = s[a:b].split('\n')
+    lc = rollup_lockctx(lines)
+    if lc is None:
+        return insert_rollup_bypass(tree)
+    if any('bypass_orig_flow:' in l for l in lines):
+        return 'already present'
+    lines[lc[1]:lc[1]] = [GUARD_MAP, 'bypass_orig_flow:', ENDIF_MAP]
+    write(path, s[:a] + '\n'.join(lines) + s[b:])
+    return 'inserted the bypass label after the gather in show_smaps_rollup()'
+
+
 def insert_rollup_bypass(tree):
     path = tree + '/fs/proc/task_mmu.c'
     s = read(path)
@@ -288,6 +329,23 @@ def insert_rollup_bypass(tree):
         return None
     a, b = span
     lines = s[a:b].split('\n')
+    lc = rollup_lockctx(lines)
+    if lc is not None:
+        if any('goto bypass_orig_flow;' in l for l in lines):
+            return 'already present'
+        e = lc[0]
+        g = next(i for i in range(e + 1, len(lines)) if 'smap_gather_stats' in lines[i])
+        at = body_decl_end(lines[e + 1:g])
+        ins = e + 1 + (at[0] if at else 0)
+        while lines[ins] == '':
+            ins += 1
+        ind = at[1] if at else '\t\t'
+        lines[ins:ins] = [GUARD_MAP,
+                          ind + 'if (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))',
+                          ind + '\tgoto bypass_orig_flow;',
+                          ENDIF_MAP, '']
+        write(path, s[:a] + '\n'.join(lines) + s[b:])
+        return 'inserted after the IS_ERR() check at the show_smaps_rollup() loop head'
     if any('bypass_orig_flow' in l for l in lines):
         return 'already present'
     heads = [i for i, l in enumerate(lines) if l in ('\tdo {', '\tfor (vma = priv->mm->mmap; vma;) {')]
@@ -413,7 +471,7 @@ RULES = [
     ('mm/memory.c', '#include <linux/susfs_def.h>', insert_memory_include),
     ('fs/proc/task_mmu.c', 'SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n\t\t\treturn 0;', insert_show_smap_guard),
     ('fs/proc/task_mmu.c', 'goto bypass_orig_flow;', insert_rollup_bypass),
-    ('fs/proc/task_mmu.c', 'bypass_orig_flow:', insert_rollup_bypass),
+    ('fs/proc/task_mmu.c', 'bypass_orig_flow:', insert_rollup_label),
     ('fs/proc/task_mmu.c', '!(SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file))))', guard_rollup_case4),
     ('fs/proc/base.c', 'SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n\t\t\tcontinue;',
      insert_map_files_readdir_skip),
@@ -635,10 +693,15 @@ def main():
             for p, marker, fn in RULES:
                 if p == path and marker in content and fn not in seen:
                     seen.add(fn)
-                    note = fn(tree)
-                    if note is None:
+                    n = fn(tree)
+                    if n is None:
+                        note = None
                         missed.append(fn.__name__)
                         break
+                    # A second rule on the same hunk finding the first one's work
+                    # must not overwrite the note that says what was placed.
+                    if note in (None, 'already present'):
+                        note = n
             # Declarations before the walk. An #include or an extern block has
             # exactly one correct home -- after the last #include -- and placing
             # it there is a proof, not a search; running the walk first meant
