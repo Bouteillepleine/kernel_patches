@@ -1475,10 +1475,18 @@ do_pathhide() {
     # extra local, so the OPlus-fitted patch misses three of its six hunks there.
     # Probed, not keyed on KERNEL_VER, for the same reason the accounting variants
     # are: both trees report 6.12.
+    # android16-6.12-2026-09 (6.12.92) backported the per-VMA-lock maps reader:
+    # proc_maps_locking_ctx, an ERR_PTR-capable query_vma_find_by_addr(), and a
+    # smaps_rollup loop that advances at its foot, so a bare `continue` spins.
     if [ "$KERNEL_VER" = 6.12 ] && grep -q 'vma_data_pages' "$d/fs/proc/task_mmu.c"; then
-        apply_first_of pathhide pathhide_6.12_gki_integration.patch \
+        local want=pathhide_6.12_gki_integration.patch
+        if grep -q 'struct proc_maps_locking_ctx' "$d/fs/proc/task_mmu.c"; then
+            want=pathhide_6.12_lockctx_integration.patch
+        fi
+        apply_first_of pathhide "$want" \
             "$PH/pathhide_6.12_integration.patch" \
-            "$PH/pathhide_6.12_gki_integration.patch"
+            "$PH/pathhide_6.12_gki_integration.patch" \
+            "$PH/pathhide_6.12_lockctx_integration.patch"
     else
         apply_or_die "$PH/pathhide_${KERNEL_VER}_integration.patch"
     fi
