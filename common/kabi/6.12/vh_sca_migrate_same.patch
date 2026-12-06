@@ -3,8 +3,29 @@ Subject: [PATCH] sched: restore android_vh_sca_migrate_same on 6.12.81
 android16-6.12 .69 and .92 carry this vendor hook; 2026-06 .81 does not.
 Stock OnePlus 15 oplus_bsp_sched_ext.ko imports
 __tracepoint_android_vh_sca_migrate_same and fails to load without it.
-Same three lines as .92.
+Same three lines as .92, plus both tracepoint symbols in the oplus
+KMI symbol list as .69/.92 have them: Kleaf trims every export the
+lists do not name.
 ---
+diff --git a/gki/aarch64/symbols/oplus b/gki/aarch64/symbols/oplus
+--- a/gki/aarch64/symbols/oplus
++++ b/gki/aarch64/symbols/oplus
+@@ -297,6 +297,7 @@
+   __traceiter_android_vh_cpufreq_fast_switch
+   __traceiter_android_vh_exit_check
+   __traceiter_android_vh_move_entity
++  __traceiter_android_vh_sca_migrate_same
+   __traceiter_android_vh_scx_restore_flags
+   __traceiter_android_vh_task_should_scx
+   __traceiter_android_vh_enq_to_priq
+@@ -452,6 +453,7 @@
+   __tracepoint_android_vh_cpufreq_fast_switch
+   __tracepoint_android_vh_exit_check
+   __tracepoint_android_vh_move_entity
++  __tracepoint_android_vh_sca_migrate_same
+   __tracepoint_android_vh_scx_restore_flags
+   __tracepoint_android_vh_task_should_scx
+   __tracepoint_android_vh_enq_to_priq
 diff --git a/include/trace/hooks/sched.h b/include/trace/hooks/sched.h
 --- a/include/trace/hooks/sched.h
 +++ b/include/trace/hooks/sched.h
