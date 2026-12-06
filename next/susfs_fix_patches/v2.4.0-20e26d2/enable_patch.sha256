@@ -1,2 +1,3 @@
 # sha256 of kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch this set fits.
 647e9207d790061e63965bab523606a9729293eec2bbff1ac7b0988d70b3a0e6  # susfs 20e26d2, 2026-12-03: KernelSU sync with upstream 4db69ea (enable patch strips the hook includes and ksu_stop_ksud_execve_hook)
+ab977779f5169862180f50bcb093580379418d791c52db871ecfccf91853ba59  # susfs eb82180, 2026-12-05: HIDE_KSU_SUSFS_SYMBOLS refactor, Kconfig help text only
