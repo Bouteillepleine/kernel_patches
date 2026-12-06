@@ -1,0 +1,44 @@
+Subject: [PATCH] sched: restore android_vh_sca_migrate_same on 6.12.81
+
+android16-6.12 .69 and .92 carry this vendor hook; 2026-06 .81 does not.
+Stock OnePlus 15 oplus_bsp_sched_ext.ko imports
+__tracepoint_android_vh_sca_migrate_same and fails to load without it.
+Same three lines as .92.
+---
+diff --git a/include/trace/hooks/sched.h b/include/trace/hooks/sched.h
+--- a/include/trace/hooks/sched.h
++++ b/include/trace/hooks/sched.h
+@@ -434,6 +434,11 @@
+ DECLARE_HOOK(android_vh_move_entity,
+ 	TP_PROTO(int *move, unsigned int flags),
+ 	TP_ARGS(move, flags));
++
++DECLARE_HOOK(android_vh_sca_migrate_same,
++	TP_PROTO(struct task_struct *p, struct affinity_context *ctx),
++	TP_ARGS(p, ctx));
++
+ DECLARE_HOOK(android_vh_scx_restore_flags,
+ 	TP_PROTO(const struct sched_class *prev_class,
+ 		 const struct sched_class *next_class,
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -3294,6 +3294,7 @@
+ 
+ 	if (!(ctx->flags & SCA_MIGRATE_ENABLE)) {
+ 		if (cpumask_equal(&p->cpus_mask, ctx->new_mask)) {
++			trace_android_vh_sca_migrate_same(p, ctx);
+ 			if (ctx->flags & SCA_USER)
+ 				swap(p->user_cpus_ptr, ctx->user_mask);
+ 			goto out;
+diff --git a/kernel/sched/vendor_hooks.c b/kernel/sched/vendor_hooks.c
+--- a/kernel/sched/vendor_hooks.c
++++ b/kernel/sched/vendor_hooks.c
+@@ -111,6 +111,7 @@
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_update_blocked_fair);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_set_task_comm);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_move_entity);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_sca_migrate_same);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_scx_restore_flags);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_enq_to_priq);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_scx_switch_repeat_skip);
