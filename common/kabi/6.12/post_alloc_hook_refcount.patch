@@ -1,0 +1,49 @@
+diff --git a/mm/compaction.c b/mm/compaction.c
+index 835103888..abe6e5102 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -93,7 +93,6 @@ static inline bool is_via_compact_memory(int order) { return false; }
+ static struct page *mark_allocated_noprof(struct page *page, unsigned int order, gfp_t gfp_flags)
+ {
+ 	post_alloc_hook(page, order, __GFP_MOVABLE);
+-	set_page_refcounted(page);
+ 	return page;
+ }
+ #define mark_allocated(...)	alloc_hooks(mark_allocated_noprof(__VA_ARGS__))
+@@ -1910,7 +1909,6 @@ static struct folio *compaction_alloc_noprof(struct folio *src, unsigned long da
+ 	dst = (struct folio *)freepage;
+ 
+ 	post_alloc_hook(&dst->page, order, __GFP_MOVABLE);
+-	set_page_refcounted(&dst->page);
+ 	if (order)
+ 		prep_compound_page(&dst->page, order);
+ 	cc->nr_freepages -= 1 << order;
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 8b6a8fb1d..d763a8a42 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -1814,6 +1814,8 @@ inline void post_alloc_hook(struct page *page, unsigned int order,
+ 	zero_tags = init && (gfp_flags & __GFP_ZEROTAGS);
+ 
+ 	set_page_private(page, 0);
++	/* OnePlus uxmem_opt.ko and zram.ko call post_alloc_hook() and expect a refcounted page. */
++	set_page_refcounted(page);
+ 
+ 	arch_alloc_page(page, order);
+ 	debug_pagealloc_map_pages(page, 1 << order);
+@@ -1869,7 +1871,6 @@ void prep_new_page(struct page *page, unsigned int order, gfp_t gfp_flags,
+ 							unsigned int alloc_flags)
+ {
+ 	post_alloc_hook(page, order, gfp_flags);
+-	set_page_refcounted(page);
+ 
+ 	if (order && (gfp_flags & __GFP_COMP))
+ 		prep_compound_page(page, order);
+@@ -7114,7 +7115,6 @@ static void split_free_pages(struct list_head *list)
+ 			int i;
+ 
+ 			post_alloc_hook(page, order, __GFP_MOVABLE);
+-			set_page_refcounted(page);
+ 			if (!order)
+ 				continue;
+ 
