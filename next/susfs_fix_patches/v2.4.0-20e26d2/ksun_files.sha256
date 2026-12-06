@@ -33,6 +33,8 @@
 # susfs 936738f, builder 5fadbf33; all 8 fix patches applied, build green).
 # init.c re-captured from run 47072397219 (KSU 4db69eacf2c1993662997a6cdacd59c16ae9f56c,
 # upstream added ksu_stop_ksud_execve_hook; fix_init.c.patch refreshed).
+# dispatch.c re-captured from run 47657004936 (KSU b810f4c6e78bbde8fba7a5f5d2d9c609634092ab,
+# susfs eb82180, upstream added the fastbootd supercall; fix_dispatch.c.patch applied).
 # Refresh from the block the builder prints on mismatch -- never from upstream.
 67a7fd6192ad6b293c3d59a8cf0989281f82abdf06e0bc9391938cacca417dda  kernel/Kbuild
 1f3c62bb57feb89067992022e0783a4fb4e050af1e6a4dfa1996118fa1a340a8  kernel/core/init.c
@@ -41,5 +43,5 @@
 64e62654643e3d3e73e0fcb1849aa3f2bf33728624347293491ec4b16e9fbab4  kernel/feature/sucompat.c
 df977f1ac5d26c61dbdec70d46967ff25e7f8b55c0a62aede7b8a90a0d2b1336  kernel/hook/setuid_hook.c
 998a5c231363f38bfd2f85be029b27169dc1a299af249ca89b80620c9ccc349a  kernel/selinux/rules.c
-649693c8ec946a163e280051b14399f340ea5b3541b574a379e3dbd22c9447a3  kernel/supercall/dispatch.c
+7d8aeceaf1a20425a577479acc780d3fabf0f30cebc776b8d20a9228faf2a8a7  kernel/supercall/dispatch.c
 056e1c276b06570dfebb254cfca9df3d077bb3f1ca79f4986e40d12b47a66c0c  kernel/supercall/supercall.c

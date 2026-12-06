@@ -1,0 +1,17 @@
+--- a/kernel/runtime/ksud_integration.c
++++ b/kernel/runtime/ksud_integration.c
+@@ -492,11 +492,11 @@
+     if (*type == EV_KEY && *code == KEY_VOLUMEUP) {
+         int val = *value;
+         if (val) {
++            // As for KEY_VOLUMEDOWN: on_post_fs_data() disables the hook.
++            if (is_volumeup_enough(volumeup_pressed_count))
++                return 0;
+             // key pressed, count it
+             volumeup_pressed_count += 1;
+-            if (is_volumeup_enough(volumeup_pressed_count)) {
+-                ksu_stop_input_hook_runtime();
+-            }
+         }
+     }
+ 
