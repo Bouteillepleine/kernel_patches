@@ -1,0 +1,34 @@
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -3961,6 +3961,15 @@
+ 		error = -ENOENT;
+ 		goto exit3;
+ 	}
++	{
++		extern bool ghost_hidden_path(const struct path *gp);
++		struct path gpath = { .mnt = path.mnt, .dentry = dentry };
++
++		if (unlikely(ghost_hidden_path(&gpath))) {
++			error = -ENOENT;
++			goto exit3;
++		}
++	}
+ 	error = security_path_rmdir(&path, dentry);
+ 	if (error)
+ 		goto exit3;
+@@ -4078,6 +4087,15 @@
+ 	dentry = __lookup_hash(&last, path.dentry, lookup_flags);
+ 	error = PTR_ERR(dentry);
+ 	if (!IS_ERR(dentry)) {
++		if (d_is_positive(dentry)) {
++			extern bool ghost_hidden_path(const struct path *gp);
++			struct path gpath = { .mnt = path.mnt, .dentry = dentry };
++
++			if (unlikely(ghost_hidden_path(&gpath))) {
++				error = -ENOENT;
++				goto exit2;
++			}
++		}
+ 		/* Why not before? Because we want correct error value */
+ 		if (last.name[last.len])
+ 			goto slashes;

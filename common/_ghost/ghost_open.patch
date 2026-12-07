@@ -1,6 +1,6 @@
 --- a/fs/namei.c
 +++ b/fs/namei.c
-@@ -3742,4 +3742,28 @@
+@@ -3742,4 +3742,25 @@
  			return error;
  	}
 +	{
@@ -9,13 +9,9 @@
 +		if (!(file->f_mode & FMODE_CREATED) &&
 +		    unlikely(ghost_hidden_path(&nd->path))) {
 +			/*
-+			 * An absent name reaching here under O_CREAT is
-+			 * answered by the write check and not by the lookup:
-+			 * on a read-only ROM mount that is -EROFS, so a flat
-+			 * -ENOENT is an oracle in the other direction. Derive
-+			 * it from the same helper filename_create() takes err2
-+			 * from, which is the answer ghost_create.patch hands
-+			 * back for the same question.
++			 * Under O_CREAT an absent name is answered by the
++			 * create checks, not the lookup: -EROFS on a read-only
++			 * mount, else -EACCES, as in filename_create().
 +			 */
 +			if (op->open_flag & O_CREAT) {
 +				int gerr = mnt_want_write(nd->path.mnt);
@@ -23,6 +19,7 @@
 +				if (gerr)
 +					return gerr;
 +				mnt_drop_write(nd->path.mnt);
++				return -EACCES;
 +			}
 +			return -ENOENT;
 +		}
