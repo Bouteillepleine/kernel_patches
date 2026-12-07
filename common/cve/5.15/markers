@@ -3,3 +3,6 @@
 0910-CVE-2026-43499|kernel/locking/rtmutex.c|fixed|raw_spin_lock\(&waiter_task->pi_lock\)
 0913-CVE-2024-50154|net/ipv4/inet_connection_sock.c|fixed|^static bool __inet_csk_reqsk_queue_drop\(
 0914-CVE-2024-53206|net/ipv4/inet_connection_sock.c|fixed|^\treqsk_put\(oreq\);$
+0917-CVE-2026-98260|fs/exec.c|fixed|^static void posixtimer_exec\(
+0918-CVE-2026-99491|drivers/hid/wacom_wac.c|fixed|wacom_report_touch_mute\(
+0919-CVE-2026-99490|drivers/hid/wacom_wac.c|fixed|pen = rcu_dereference\(wacom->shared->pen\)
