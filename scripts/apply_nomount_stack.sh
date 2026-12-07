@@ -1033,6 +1033,18 @@ verify_ghost() {
     n=$(grep -c 'ghost_hidden_path' "$d/fs/xattr.c" 2>/dev/null || echo 0)
     [ "$n" -eq 8 ] || die "_ghost: fs/xattr.c has $n ghost_hidden_path references, expected 8 (one extern + one call per wrapper)"
 
+    infn "$d/fs/namei.c" '^(long|int) do_unlinkat' 'ghost_hidden_path(&gpath)' \
+        "_ghost: the unlink(2) guard is not inside do_unlinkat() -- a hidden file answers EACCES/EISDIR/ENOTDIR where an absent one answers ENOENT"
+    seg="$(awk '/^(long|int) do_unlinkat/,/^}/' "$d/fs/namei.c" 2>/dev/null)" || true
+    seg="${seg%%goto slashes*}"
+    case "$seg" in
+    *ghost_hidden_path*) ;;
+    *) die "_ghost: the unlink(2) guard comes after the trailing-slash test, so unlink(\"P/\") still answers EISDIR/ENOTDIR for a hidden P" ;;
+    esac
+    infn "$d/fs/namei.c" '^(long|int) do_rmdir' 'ghost_hidden_path(&gpath)' \
+        "_ghost: the rmdir(2) guard is not inside do_rmdir() -- a hidden directory answers EACCES/ENOTEMPTY where an absent one answers ENOENT"
+    infn "$d/fs/namei.c" '^static int do_open' 'return -EACCES;' \
+        "_ghost: the open(2) guard answers O_CREAT on a hidden path with ENOENT again. An absent name under O_CREAT gets EROFS or EACCES from the create checks; ENOENT is impossible in a directory that exists."
     infn "$d/fs/namei.c" '^int do_renameat2' 'struct path gpath = { .mnt = old_path.mnt, .dentry = old_dentry }'         "_ghost: the rename(2) source guard is not inside do_renameat2() -- a hidden source renames like any other file, which both answers where an absent one says ENOENT and moves the object out of the path that hides it"
     if awk '/^int do_renameat2/,/^}/' "$d/fs/namei.c" | grep -q 'err2'; then
         die "_ghost: the create guard landed in do_renameat2, not filename_create. The rename guard belongs there; the err2/-EACCES one does not."
@@ -1048,6 +1060,13 @@ verify_ghost() {
     # and the measured leak for @init_monitor's shape is dgram-only, so asserting
     # the old site would pass on a build that closes nothing. Both shapes reach
     # every connect(2) and sendto(2) on an abstract name.
+    if grep -q '^static struct sock \*unix_find_bsd' "$d/net/unix/af_unix.c" 2>/dev/null; then
+        infn "$d/net/unix/af_unix.c" '^static struct sock \*unix_find_bsd' 'ghost_hidden_path(&path)' \
+            "_ghost: the path-socket guard is not inside unix_find_bsd() -- connect(2) to a hidden /dev/socket/<name> answers EACCES where an absent one answers ENOENT"
+    else
+        infn "$d/net/unix/af_unix.c" '^static struct sock \*unix_find_other' 'ghost_hidden_path(&path)' \
+            "_ghost: the path-socket guard is not inside unix_find_other()'s sun_path arm -- connect(2) to a hidden /dev/socket/<name> answers EACCES where an absent one answers ENOENT"
+    fi
     if grep -q '^static struct sock \*unix_find_abstract' "$d/net/unix/af_unix.c" 2>/dev/null; then
         infn "$d/net/unix/af_unix.c" '^static struct sock \*unix_find_abstract' 'ghost_abstract_hidden(sunaddr->sun_path + 1' \
             "_ghost: the abstract-socket guard is not inside unix_find_abstract() -- a hidden @name still answers, and on 6.1+ that function is the only point both connect(2) and sendto(2) pass through"
@@ -1700,9 +1719,11 @@ do_ghost() {
     # tree, so a miss here is drift, not a version gap: apply_first_of dies rather
     # than skipping, the way the statmount guard should have.
     #
-    # Path-bound sockets need nothing here. unix_find_bsd()/the sun_path arm
-    # resolve through kern_path(), so /dev/socket/<name> is already answered by
-    # the engine's hijacked lookup ops under the same ghostpath rule.
+    # Path-bound sockets get a guard too, right after kern_path() in
+    # unix_find_bsd()/the sun_path arm. A ghostpath like /dev/socket/adbd is not
+    # an engine rule, so the lookup found it and path_permission() answered
+    # EACCES where an absent name answers ENOENT (measured on OP15). The guard
+    # gives the ENOENT.
     apply_first_of ghost-unixsock "$REQ_UNIXSOCK" \
         "$GH/ghost_unixsock.patch" "$GH/ghost_unixsock_5_15.patch" "$GH/ghost_unixsock_5_10.patch"
     # The mount-table guard. A hook framework's dex2oat/app_process bind is the
@@ -1791,6 +1812,21 @@ do_ghost() {
     esac
     apply_first_of ghost-rename "$REQ_RENAME" \
         "$GH/ghost_rename_5_10.patch" "$GH/ghost_rename_5_15.patch"
+    # unlink(2) and rmdir(2). The lookup finds the hidden dentry and
+    # vfs_unlink()/vfs_rmdir() answer EACCES (or EISDIR/ENOTDIR through the
+    # trailing-slash test), where an absent name answers ENOENT. The guard sits
+    # after the lookup and before that test. Four shapes: the unwind label and
+    # the lines around the unlink lookup differ between 5.10, 5.15/6.1, 6.6 and 6.12.
+    local REQ_REMOVE
+    case "$KERNEL_VER" in
+    6.12) REQ_REMOVE=ghost_remove_6_12.patch ;;
+    6.6) REQ_REMOVE=ghost_remove_6_6.patch ;;
+    6.1 | 5.15) REQ_REMOVE=ghost_remove_5_15.patch ;;
+    5.10) REQ_REMOVE=ghost_remove_5_10.patch ;;
+    esac
+    apply_first_of ghost-remove "$REQ_REMOVE" \
+        "$GH/ghost_remove_6_12.patch" "$GH/ghost_remove_6_6.patch" \
+        "$GH/ghost_remove_5_15.patch" "$GH/ghost_remove_5_10.patch"
     verify_ghost
     echo "::endgroup::"
 }

@@ -1,6 +1,21 @@
 --- a/net/unix/af_unix.c
 +++ b/net/unix/af_unix.c
-@@ -1045,6 +1045,18 @@ static struct sock *unix_find_other(struct net *net,
+@@ -1010,6 +1010,14 @@ static struct sock *unix_find_other(struct net *net,
+ 		err = kern_path(sunname->sun_path, LOOKUP_FOLLOW, &path);
+ 		if (err)
+ 			goto fail;
++		{
++			extern bool ghost_hidden_path(const struct path *gp) __attribute__((weak));
++
++			if (ghost_hidden_path && unlikely(ghost_hidden_path(&path))) {
++				err = -ENOENT;
++				goto put_fail;
++			}
++		}
+ 		inode = d_backing_inode(path.dentry);
+ 		err = path_permission(&path, MAY_WRITE);
+ 		if (err)
+@@ -1034,6 +1042,18 @@ static struct sock *unix_find_other(struct net *net,
  		}
  	} else {
  		err = -ECONNREFUSED;
