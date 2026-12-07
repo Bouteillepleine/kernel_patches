@@ -86,7 +86,7 @@ shift
 # a file that dry-runs perfectly and then fails to compile. Others are worse:
 # they would apply and be wrong.
 # ---------------------------------------------------------------------------
-resolve_kv() {
+resolve_kv() { # resolve_kv [hookless] -- 6.18 carries the hookless engine only
     local mk="$COMMON_KERNEL_FOLDER/Makefile" v p
     [ -f "$mk" ] || die "no $mk -- COMMON_KERNEL_FOLDER is not a kernel tree"
     v="$(sed -n 's/^VERSION[[:space:]]*=[[:space:]]*\([0-9]\+\).*/\1/p' "$mk" | head -n1)"
@@ -95,6 +95,7 @@ resolve_kv() {
     KV="$v.$p"
     case "$KV" in
     5.10 | 5.15 | 6.1 | 6.6 | 6.12) ;;
+    6.18) [ "${1:-}" = hookless ] || die "kernel 6.18 has the hookless engine only; the hook, pathhide and ghost families have no 6.18 variants" ;;
     *) die "kernel $KV is not one of 5.10 5.15 6.1 6.6 6.12 -- refusing to guess which variants it wants" ;;
     esac
     if [ -n "${KERNEL_VER:-}" ] && [ "$KERNEL_VER" != "$KV" ]; then
@@ -1864,7 +1865,7 @@ all)
     ;;
 hookless)
     need GITHUB_WORKSPACE COMMON_KERNEL_FOLDER
-    resolve_kv
+    resolve_kv hookless
     do_hookless
     ;;
 record-version)
@@ -1919,7 +1920,7 @@ ghost)
     ;;
 verify)
     need COMMON_KERNEL_FOLDER
-    resolve_kv
+    if [ "$*" = hookless ]; then resolve_kv hookless; else resolve_kv; fi
     do_verify "$@"
     ;;
 assert-config)
