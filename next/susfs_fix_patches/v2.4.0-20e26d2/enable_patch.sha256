@@ -1,3 +1,6 @@
 # sha256 of kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch this set fits.
 647e9207d790061e63965bab523606a9729293eec2bbff1ac7b0988d70b3a0e6  # susfs 20e26d2, 2026-12-03: KernelSU sync with upstream 4db69ea (enable patch strips the hook includes and ksu_stop_ksud_execve_hook)
 ab977779f5169862180f50bcb093580379418d791c52db871ecfccf91853ba59  # susfs eb82180, 2026-12-05: HIDE_KSU_SUSFS_SYMBOLS refactor, Kconfig help text only
+6a7a239d516644729e5d842d2dbaeed970d229cad6bf7a890614cb0cf0be236b  # susfs a8ec88c, 2026-12-08: KernelSU sync, susfs drops the dangling volume-up ksu_stop_input_hook_runtime() itself (fastbootd_input_hook.patch stands down)
+86769132c37fef1fed4a9f33e2e351ccc7ef5bf23cbe6b0d96962e024f26ebc3  # susfs 13815a7, 2026-12-08: sucompat cred leak fix, is_init(current_cred()) (fix_sucompat.c.patch carries it)
+9a398d944069ea5d3b6a4ed5f27e60bae7d73c28f84fe1a6b44efc32cfd6b26f  # susfs 84b95fd (gki-android14-6.1), 2026-12-08: same as 13815a7, stale index line only

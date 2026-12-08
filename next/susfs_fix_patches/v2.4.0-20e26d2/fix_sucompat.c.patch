@@ -70,7 +70,7 @@ diff --git a/kernel/feature/sucompat.c b/kernel/feature/sucompat.c
 +    if (current->pid == 1)
 +        return -EINVAL;
 +
-+    if (!is_init(get_current_cred()))
++    if (!is_init(current_cred()))
 +        return -EINVAL;
 +
 +    if (unlikely(!strcmp(filename->name, KSUD_PATH))) {
