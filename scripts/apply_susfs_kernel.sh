@@ -86,6 +86,11 @@ done
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SURGERY="$HERE/susfs_patch_surgery.py"
 GUARDS="$HERE/assert_guard_sites.py"
+# Files a KMI carries a hand port of, in place of susfs's hunks for them: 6.18
+# rewrote fs/namespace.c's mount-id allocation (IDA -> mnt_id_xa) and its list
+# types, so even the hunks that still apply there do not compile.
+PORTS="$HERE/../common/_susfs/${ANDROID_VER:-}-${KERNEL_VER:-}"
+[ -f "$PORTS/ported_from" ] || PORTS=""
 [ -f "$SURGERY" ] || die "$SURGERY is missing"
 [ -f "$GUARDS" ] || die "$GUARDS is missing"
 
@@ -155,6 +160,39 @@ fs/stat.c:6                 the su-compat preamble in vfs_statx(); ghost_statx d
 security/selinux/hooks.c:1  the susfs extern block; anchored on #define SELINUX_INODE_INIT_XATTRS 1
 EOT
         ;;
+    android17-6.18) cat <<'EOT'
+fs/Makefile:1               the susfs.o line; 6.18's obj-y list ends in file_attr.o
+fs/namei.c:3                found_sus_path in lookup_one_qstr_excl(); 6.18 declares dir bare and assigns it later
+fs/namei.c:5                the sus_path retry in lookup_one_qstr_excl(); 6.18 moved the -ENOENT/-EEXIST checks into it under found:
+fs/namei.c:8                the sus_path drop in lookup_fast()'s ref-walk branch; 6.18 d_revalidate() takes the parent inode and name
+fs/namei.c:22               OPEN_REDIRECT in vfs_readlink(); 6.18 readlink_copy() takes a length and cached links return early
+fs/open.c:2                 the susfs extern block; anchored after access_override_creds(), which 6.18 rewrote
+fs/readdir.c:5              buf.sb in old_readdir; every 6.18 readdir syscall tests fd_empty(f), not !fd_file(f)
+fs/readdir.c:6              the sb member of getdents_callback; 6.18 struct linux_dirent context drifted
+fs/readdir.c:7              filldir()'s inode declaration; 6.18 adds `unsigned int flags = d_type;`
+fs/readdir.c:8              filldir()'s sus_path skip; 6.18 tests FILLDIR_FLAG_NOINTR before signal_pending()
+fs/readdir.c:9              buf.sb in getdents; fd_empty(f)
+fs/readdir.c:10             the sb member of getdents_callback64; context drifted
+fs/readdir.c:11             filldir64()'s inode declaration; `unsigned int flags = d_type;`
+fs/readdir.c:12             filldir64()'s sus_path skip; FILLDIR_FLAG_NOINTR
+fs/readdir.c:13             buf.sb in getdents64; fd_empty(f)
+fs/readdir.c:17             buf.sb in compat old_readdir; fd_empty(f)
+fs/readdir.c:18             the sb member of compat_getdents_callback; context drifted
+fs/readdir.c:19             compat_filldir()'s inode declaration; `unsigned int flags = d_type;`
+fs/readdir.c:20             compat_filldir()'s sus_path skip; FILLDIR_FLAG_NOINTR
+fs/readdir.c:21             buf.sb in compat getdents; fd_empty(f)
+fs/stat.c:1                 the susfs include and extern block; 6.18 includes trace/events/timestamp.h
+fs/stat.c:2                 sus_kstat in vfs_getattr_nosec(); 6.18 checks ->getattr()'s result, then does bdev_statx()
+fs/stat.c:3                 the init.rc fstat hook in vfs_fstat(); 6.18 returns vfs_getattr() directly
+fs/stat.c:4                 the sus_kstat mnt_id spoof in vfs_statx_path(); 6.18 takes a const path
+fs/stat.c:6                 the su-compat preamble in vfs_statx(); 6.18 has statx_lookup_flags()
+mm/memory.c:2               the sus_map stop in __access_remote_vm(); 6.18 declares struct folio there
+scripts/kallsyms.c:1        the symbol-hide flag; 6.15 dropped --absolute-percpu, which it anchors on
+scripts/kallsyms.c:3        the --ksu-susfs-symbol-hide option; same
+scripts/link-vmlinux.sh:1   the --ksu-susfs-symbol-hide flag; same
+security/selinux/hooks.c:1  the susfs extern block; anchored on #define SELINUX_INODE_INIT_XATTRS 1
+EOT
+        ;;
     *) die "no expected-reject record for ${ANDROID_VER:-?}-${KERNEL_VER:-?}" ;;
     esac
 }
@@ -181,6 +219,37 @@ gate() { # gate <patch> <rejects...>
         printf '%s\n' "$@" | grep -qxF -- "$spec" || unused="$unused $spec"
     done <<< "$allowed"
     [ -z "$unused" ] || note "on record but clean here (another sublevel of this KMI rejects them):$unused"
+}
+
+# Each port names the fingerprint of the susfs hunks it was made from. When
+# susfs changes them the port is stale, and building it would ship the old
+# behaviour under the new version, so that stops the build instead.
+drop_ported() { # drop_ported <patch>
+    local patch="$1" want file have stale="" drops=()
+    while read -r want file; do
+        case "$want" in '' | '#'*) continue ;; esac
+        [ -f "$PORTS/$file.patch" ] || die "$PORTS/ported_from names $file but there is no $file.patch"
+        have="$(python3 -I "$SURGERY" --fingerprint "$file" "$patch")"
+        [ "$have" = "$want" ] || stale="$stale $file"
+        drops+=(--drop "$file")
+    done < "$PORTS/ported_from"
+    if [ -n "$stale" ]; then
+        echo "::error::apply_susfs_kernel: susfs changed its hunks for:$stale since common/_susfs/$(basename "$PORTS") was ported."
+        echo "Re-port them from $(basename "$SRC_PATCH") and update the fingerprints in ported_from:"
+        for file in $stale; do echo "  $(python3 -I "$SURGERY" --fingerprint "$file" "$patch")  $file"; done
+        exit 1
+    fi
+    python3 -I "$SURGERY" --drop-only "${drops[@]}" "$patch" . >/dev/null
+    note "hand ports in place of susfs's hunks: $(awk '$1 !~ /^#/ && NF { printf "%s ", $2 }' "$PORTS/ported_from")"
+}
+
+apply_ports() {
+    local want file
+    while read -r want file; do
+        case "$want" in '' | '#'*) continue ;; esac
+        patch -p1 -F0 --forward < "$PORTS/$file.patch" >/dev/null ||
+            die "hand port $file.patch does not apply at fuzz 0"
+    done < "$PORTS/ported_from"
 }
 
 do_prepare() { # do_prepare <patch-to-reconcile>
@@ -232,8 +301,25 @@ do_verify() {
     before="$(md5sum "$tm" | cut -d' ' -f1)"
     sed -i -E 's@^([[:blank:]]{3,})end = VMA_PAD_START\(vma\);[[:blank:]]*$@\1end = vma->vm_end;@' "$tm"
     sed -i -E '/^[[:blank:]]{3,}__fold_filemap_fixup_entry\(/d' "$tm"
+    # ...and returns early on __VM_NO_COMPAT, which 6.18 removed along with the
+    # stock check that block mirrors.
+    if ! grep -rqs 'define __VM_NO_COMPAT' include/ arch/arm64/include/; then
+        sed -i '/^\t\t\t\tif (flags & __VM_NO_COMPAT) {$/,/^\t\t\t\t}$/d' "$tm"
+        ! grep -q '__VM_NO_COMPAT' "$tm" || die "could not drop the __VM_NO_COMPAT test from $tm"
+    fi
     [ "$before" = "$(md5sum "$tm" | cut -d' ' -f1)" ] ||
-        note "neutralised OPEN_REDIRECT VMA_PAD_START/__fold references in $tm"
+        note "neutralised OPEN_REDIRECT VMA_PAD_START/__fold/__VM_NO_COMPAT references in $tm"
+
+    # 6.18 split the cred half of task_security_struct out as
+    # cred_security_struct, which selinux_cred() now returns. susfs's copy of
+    # selinux_lsm_setattr() still declares the old type; the fields are the same.
+    if grep -q 'struct cred_security_struct \*selinux_cred(' security/selinux/include/objsec.h 2>/dev/null &&
+        grep -q '^static int susfs_selinux_lsm_setattr(' security/selinux/hooks.c; then
+        sed -i '/^static int susfs_selinux_lsm_setattr(/,/^}/s/^\tstruct task_security_struct \*tsec;$/\tstruct cred_security_struct *tsec;/' security/selinux/hooks.c
+        awk '/^static int susfs_selinux_lsm_setattr\(/{f=1} f&&/struct task_security_struct/{bad=1} f&&/^}/{f=0} END{exit bad}' security/selinux/hooks.c ||
+            die "susfs_selinux_lsm_setattr() still uses task_security_struct"
+        note "susfs_selinux_lsm_setattr(): tsec is a cred_security_struct on this tree"
+    fi
 
     # The susfs preinit hooks in fs/exec.c are for KSU trees without their own.
     if grep -q '#ifndef KSU_NO_PREINIT' fs/exec.c && ! grep -q '^#define KSU_NO_PREINIT' fs/exec.c; then
@@ -283,6 +369,12 @@ do_verify() {
 }
 
 case "$CMD" in
+prepare | apply)
+    [ -z "$PORTS" ] || die "${ANDROID_VER}-${KERNEL_VER} carries hand ports, which only the all mode applies"
+    ;;
+esac
+
+case "$CMD" in
 prepare)
     # Reconcile in place: the caller applies the patch itself and re-derives
     # this path, so it has to see the reconciled version.
@@ -300,8 +392,10 @@ all)
     WORK="$(mktemp -d)"
     trap 'rm -rf "$WORK"' EXIT
     cp "$SRC_PATCH" "$WORK/50_add.patch"
+    [ -z "$PORTS" ] || drop_ported "$WORK/50_add.patch"
     do_prepare "$WORK/50_add.patch"
     do_apply "$WORK/50_add.patch"
+    [ -z "$PORTS" ] || apply_ports
     do_verify
     ;;
 esac

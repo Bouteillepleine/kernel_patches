@@ -3,6 +3,8 @@
 
 usage: susfs_patch_surgery.py [--drop <file>]... <patch> <tree-root> [<file:hunk> ...]
        susfs_patch_surgery.py --show <patch> <tree-root> <file:hunk> ...
+       susfs_patch_surgery.py --fingerprint <file> <patch>
+       susfs_patch_surgery.py --drop-only --drop <file>... <patch> <tree-root>
 
 --drop removes every hunk of that file from the patch: the tree keeps its own
 version (selinuxfs.c, where the KSU side and NoMount already own the hiding).
@@ -28,6 +30,7 @@ guard belongs in, [decl] an include or extern block put after the last #include,
 WHICH rejects are expected at all is not decided here -- apply_susfs.sh holds
 that record per KMI and fails the build on a reject it has never seen.
 """
+import hashlib
 import io
 import re
 import sys
@@ -466,6 +469,193 @@ def insert_top_declarations(tree, path, hunk):
     return 'declarations placed after the last #include (line %d)' % (last + 1)
 
 
+def header_function(hunk):
+    m = re.match(r'@@ [^@]* @@ ?[^(]*?\b([A-Za-z_]\w*)\s*\(', hunk[0])
+    return m.group(1) if m else None
+
+
+# A hunk adding only local declarations has one home: the end of the
+# declaration block of the function its @@ header names. 6.18's
+# lookup_one_qstr_excl() declares `dir` bare and assigns it later, so the
+# context `struct inode *dir = base->d_inode;` is gone while the function stays.
+def insert_local_declarations(tree, path, hunk):
+    runs = added_runs(hunk)
+    if not runs or has_deletions(hunk):
+        return None
+    block = '\n'.join(runs).split('\n')
+    if not any(DECL_RE.match(l) for l in block):
+        return None
+    if any(l.strip() and not (PP_RE.match(l) or DECL_RE.match(l)) for l in block):
+        return None
+    name = header_function(hunk)
+    fpath = tree + '/' + path
+    s = read(fpath)
+    span = function_span(s, name) if name else None
+    if span is None:
+        return None
+    a, b = span
+    if '\n'.join(block) in s[a:b]:
+        return 'already present'
+    # The header names whatever function precedes the hunk: readdir.c's
+    # getdents_callback64 struct sits under SYSCALL_DEFINE3(getdents, ...),
+    # which is also defined four more times. One definition, and most of the
+    # hunk's own context inside it.
+    if len(re.findall(r'^[^\n;]*\b' + re.escape(name) + r'\s*\([^;{}]*\)\s*\n\{\n', s, re.M)) != 1:
+        return None
+    lines = s[a:b].split('\n')
+    ctx = [l[1:] for l in body_lines(hunk) if l.startswith(' ') and l[1:].strip()]
+    if not ctx or 2 * sum(1 for c in ctx if c in lines) <= len(ctx):
+        return None
+    at = body_decl_end(lines)
+    if at is None:
+        return None
+    i = at[0]
+    while i > 0 and not lines[i - 1].strip():
+        i -= 1
+    lines = lines[:i] + block + lines[i:]
+    write(fpath, s[:a] + '\n'.join(lines) + s[b:])
+    return 'declarations placed at the end of those of %s()' % name
+
+
+def fingerprint(hunk):
+    return hashlib.sha256(added(hunk).encode()).hexdigest()[:16]
+
+
+def place_in(tree, path, func, block, anchor, after=False):
+    """Put block next to the one line of func() matching anchor."""
+    fpath = tree + '/' + path
+    s = read(fpath)
+    span = function_span(s, func)
+    if span is None:
+        return None
+    a, b = span
+    lines = s[a:b].split('\n')
+    hits = [i for i, l in enumerate(lines) if re.match(anchor, l)]
+    if len(hits) != 1:
+        return None
+    i = hits[0] + (1 if after else 0)
+    lines = lines[:i] + block.split('\n') + lines[i:]
+    write(fpath, s[:a] + '\n'.join(lines) + s[b:])
+    return '%s %s() line %d' % ('after' if after else 'before', func, hits[0] + 1)
+
+
+# Hunks whose context is gone because the code around them was rewritten, not
+# drifted -- android17-6.18 for all of them. Each placement was written against
+# one version of the hunk and checks its fingerprint first: a hunk susfs has
+# changed since is declined, so it rejects loudly instead of landing stale.
+
+# 6.18 readlink_copy() takes a length, and cached symlinks return before the
+# get_link() path, so the spoof goes in both. Not above the IOP_CACHED_LINK
+# test: that would also answer readlink() on a redirected regular file, which
+# returns -EINVAL everywhere else.
+def place_vfs_readlink_spoof(tree, hunk):
+    if fingerprint(hunk) != 'c11b7e97f8eb3d99':
+        return None
+    path = tree + '/fs/namei.c'
+    s = read(path)
+    span = function_span(s, 'vfs_readlink')
+    if span is None:
+        return None
+    cached = ('\tif (inode->i_opflags & IOP_CACHED_LINK)\n'
+              '\t\treturn readlink_copy(buffer, buflen, inode->i_link, inode->i_linklen);\n')
+    if s[span[0]:span[1]].count(cached) != 1:
+        return None
+    s = s[:span[0]] + s[span[0]:span[1]].replace(cached,
+        '\tif (inode->i_opflags & IOP_CACHED_LINK) {\n'
+        '#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n'
+        '\t\tif (SUSFS_IS_INODE_OPEN_REDIRECT(inode)) {\n'
+        '\t\t\tres = susfs_open_redirect_spoof_vfs_readlink(inode, buffer, buflen);\n'
+        '\t\t\tif (!res)\n'
+        '\t\t\t\treturn res;\n'
+        '\t\t}\n'
+        '#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n'
+        '\t\treturn readlink_copy(buffer, buflen, inode->i_link, inode->i_linklen);\n'
+        '\t}\n') + s[span[1]:]
+    write(path, s)
+    n = place_in(tree, 'fs/namei.c', 'vfs_readlink', added_runs(hunk)[0],
+                 r'^\tres = readlink_copy\(buffer, buflen, link, strlen\(link\)\);$')
+    return None if n is None else 'in the cached-link branch and ' + n
+
+
+# 6.18 vfs_getattr_nosec() no longer returns ->getattr() directly: it checks the
+# result, fills generically otherwise, then does bdev_statx(). The marking
+# block goes in verbatim; the spoof moves after the if/else, which is where
+# both of 6.12's spoof sites ended up.
+def place_getattr_nosec_kstat(tree, hunk):
+    if fingerprint(hunk) != '9661b2bc1ff419df':
+        return None
+    path = tree + '/fs/stat.c'
+    s = read(path)
+    span = function_span(s, 'vfs_getattr_nosec')
+    if span is None:
+        return None
+    body = s[span[0]:span[1]]
+    tail = '\t\tgeneric_fillattr(idmap, request_mask, inode, stat);\n\t}\n'
+    if body.count('\tif (inode->i_op->getattr) {\n') != 1 or body.count(tail) != 1:
+        return None
+    body = body.replace('\tif (inode->i_op->getattr) {\n',
+                        added_runs(hunk)[0] + '\n\tif (inode->i_op->getattr) {\n')
+    body = body.replace(tail, tail +
+        '#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n'
+        '\tif (stat->result_mask & STATX_SUS_KSTAT)\n'
+        '\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT);\n'
+        '\telse if (stat->result_mask & STATX_SUS_KSTAT_FUSE)\n'
+        '\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT_FUSE);\n'
+        '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n')
+    write(path, s[:span[0]] + body + s[span[1]:])
+    return 'marked before ->getattr() and spoofed after it in vfs_getattr_nosec()'
+
+
+# 6.18 vfs_fstat() returns vfs_getattr() directly.
+def place_vfs_fstat_hook(tree, hunk):
+    if fingerprint(hunk) != '3a2b5968c013352f':
+        return None
+    return place_in(tree, 'fs/stat.c', 'vfs_fstat',
+        '#ifdef CONFIG_KSU_SUSFS\n'
+        '\tif (static_branch_unlikely(&ksu_is_init_rc_hook_enabled)) {\n'
+        '\t\tint error = vfs_getattr(&fd_file(f)->f_path, stat, STATX_BASIC_STATS, 0);\n\n'
+        '\t\tksu_handle_vfs_fstat(fd, &stat->size);\n'
+        '\t\treturn error;\n'
+        '\t}\n'
+        '#endif // #ifdef CONFIG_KSU_SUSFS',
+        r'^\treturn vfs_getattr\(&fd_file\(f\)->f_path, stat, STATX_BASIC_STATS, 0\);$')
+
+
+# 6.15 dropped --absolute-percpu, which every kallsyms hunk anchors on.
+def place_kallsyms_flag(tree, hunk):
+    path = tree + '/scripts/kallsyms.c'
+    s = read(path)
+    if 'static int ksu_susfs_symbol_hide;' in s:
+        return 'already present'
+    usage = 'in.map > out.S\\n");'
+    if s.count('\nstatic void usage(void)\n') != 1 or s.count(usage) != 1:
+        return None
+    s = s.replace('\nstatic void usage(void)\n', '\nstatic int ksu_susfs_symbol_hide;\n\nstatic void usage(void)\n', 1)
+    s = s.replace(usage, '[--ksu-susfs-symbol-hide] ' + usage, 1)
+    write(path, s)
+    return 'declared before usage()'
+
+
+def place_kallsyms_option(tree, hunk):
+    return place_in(tree, 'scripts/kallsyms.c', 'main', added_runs(hunk)[0],
+                    r'^\t+\{"all-symbols",', after=True)
+
+
+def place_link_vmlinux_flag(tree, hunk):
+    return place_in(tree, 'scripts/link-vmlinux.sh', 'kallsyms', added_runs(hunk)[0],
+                    r'^\tinfo KSYMS ')
+
+
+HUNK_RULES = [
+    ('fs/namei.c', 'susfs_open_redirect_spoof_vfs_readlink', place_vfs_readlink_spoof),
+    ('fs/stat.c', 'susfs_is_inode_sus_kstat(d_backing_inode(path->dentry), &is_fuse)', place_getattr_nosec_kstat),
+    ('fs/stat.c', 'ksu_handle_vfs_fstat(fd, &stat->size);', place_vfs_fstat_hook),
+    ('scripts/kallsyms.c', 'static int ksu_susfs_symbol_hide;', place_kallsyms_flag),
+    ('scripts/kallsyms.c', '"ksu-susfs-symbol-hide"', place_kallsyms_option),
+    ('scripts/link-vmlinux.sh', '--ksu-susfs-symbol-hide', place_link_vmlinux_flag),
+]
+
+
 RULES = [
     ('fs/exec.c', '#include <linux/susfs_def.h>', insert_exec_include),
     ('mm/memory.c', '#include <linux/susfs_def.h>', insert_memory_include),
@@ -588,25 +778,37 @@ def walk_from(lines, body, start):
     return out, None
 
 
-def reapply_additive(tree, path, hunk):
+# need[path][run] is how often the whole patch adds run to path. readdir.c adds
+# the same buf.sb line to five syscalls; on 6.18 all five reject, and a bare
+# `run in text` saw the first placed copy and dropped the other four.
+def reapply_additive(tree, path, hunk, need):
     if has_deletions(hunk):
         return None
     fpath = tree + '/' + path
     text = read(fpath)
     lines = text.split('\n')
     runs = added_runs(hunk)
-    if runs and all(r in text for r in runs):
+    if runs and all(text.count(r) >= need[path][r] for r in runs):
         return 'already present'
     body = body_lines(hunk)
     ctx = [l[1:] if l.startswith(' ') else l for l in body if not l.startswith('+') and not l.startswith('-')]
     if not ctx:
         return None
     old_start = int(re.match(r'@@ -(\d+)', hunk[0]).group(1)) - 1
+    # The @@ header names the function the hunk sits in. readdir.c's five
+    # syscalls share every context line susfs anchors on, so nearest-by-line-
+    # number put compat_old_readdir's guard into getdents64 on 6.18. When the
+    # tree has that header exactly once, matches inside its body come first.
+    head = re.match(r'@@ [^@]* @@ ?(.*)', hunk[0]).group(1).rstrip()
+    hits = [i for i, l in enumerate(lines) if len(head) >= 8 and l.startswith(head)]
+    lo = hits[0] if len(hits) == 1 else None
+    hi = next((j for j in range(lo + 1, len(lines)) if lines[j].startswith('}')), len(lines)) if lo is not None else None
     cands = []
     for k, c in enumerate(ctx):
         if len(c.strip()) < 8:
             continue
-        cands = sorted((i for i, l in enumerate(lines) if l == c), key=lambda i: abs(i - (old_start + k)))
+        key = lambda i: (lo is not None and not lo < i <= hi, abs(i - (old_start + k)))
+        cands = sorted((i for i, l in enumerate(lines) if l == c), key=key)
         if cands:
             break
     if not cands:
@@ -655,13 +857,23 @@ def show(patch_path, specs):
 
 
 def main():
-    args, drop, showing = [], set(), False
+    args, drop, showing, drop_only = [], set(), False, False
     it = iter(sys.argv[1:])
     for a in it:
         if a == '--drop':
             drop.add(next(it, ''))
         elif a == '--show':
             showing = True
+        elif a == '--drop-only':
+            drop_only = True
+        elif a == '--fingerprint':
+            # What a hand port was made from: the lines a file's hunks add and
+            # remove, without @@ numbers or context, which every rebase moves.
+            want = next(it, '')
+            body = [l for sec in split_patch(read(next(it, ''))) if sec[1] == want
+                    for h in sec[2] for l in body_lines(h) if l[:1] in ('+', '-')]
+            print(hashlib.sha256('\n'.join(body).encode()).hexdigest() if body else '')
+            return 0
         else:
             args.append(a)
     if len(args) < 2:
@@ -676,6 +888,12 @@ def main():
 
     sections = split_patch(read(patch_path))
     done, failed = [], []
+    need = {}
+    for _pre, path, hunks in sections:
+        c = need.setdefault(path, {})
+        for h in hunks:
+            for r in added_runs(h):
+                c[r] = c.get(r, 0) + 1
 
     for sec in sections:
         _pre, path, hunks = sec
@@ -702,6 +920,13 @@ def main():
                     # must not overwrite the note that says what was placed.
                     if note in (None, 'already present'):
                         note = n
+            if note is None and not missed:
+                for p, marker, fn in HUNK_RULES:
+                    if p == path and marker in content:
+                        note = fn(tree, hunk)
+                        if note is None:
+                            missed.append(fn.__name__)
+                        break
             # Declarations before the walk. An #include or an extern block has
             # exactly one correct home -- after the last #include -- and placing
             # it there is a proof, not a search; running the walk first meant
@@ -711,7 +936,11 @@ def main():
             if note is None:
                 note, how = insert_top_declarations(tree, path, hunk), 'decl'
             if note is None:
-                note, how = reapply_additive(tree, path, hunk), 'walk'
+                note, how = reapply_additive(tree, path, hunk, need), 'walk'
+            # Only once the walk has found no context: every KMI before 6.18
+            # has its declaration-only rejects placed by the walk, and they stay so.
+            if note is None:
+                note, how = insert_local_declarations(tree, path, hunk), 'local'
             # A named rule that no longer fits is a defect in the rule, and the
             # walk silently covering for it is how it stays hidden: the show_smap
             # rule missed on 12 of 26 jobs and nothing said so.
@@ -732,6 +961,10 @@ def main():
                 continue
             done.append('%s hunk #%d -> [%s] %s' % (path, idx, how, note))
         sec[2] = keep
+
+    if drop_only:
+        write(patch_path, join_patch(sections))
+        return 0
 
     repaired = []
     for path, marker, fn in REPAIRS:

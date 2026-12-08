@@ -26,10 +26,13 @@ targets on a tree that is in fact correct. 6.6 and 6.12 keep the single
 function, so both shapes have to pass.
 """
 import io
+import os
 import re
 import sys
 
-# (file, function, needle)
+# (file, function, needle[, kernel version]). `MACRO:name` is a syscall body:
+# readdir.c's five syscalls share every line susfs anchors on, and on 6.18 the
+# context walk put one syscall's buf.sb into another's.
 SITES = [
     ('fs/proc/task_mmu.c', 'show_map_vma', 'susfs_sus_kstat_spoof_show_map_vma'),
     ('fs/proc/task_mmu.c', 'show_smap', 'SUSFS_IS_INODE_SUS_MAP'),
@@ -38,6 +41,16 @@ SITES = [
     ('fs/proc/base.c', 'proc_map_files_readdir', 'SUSFS_IS_INODE_SUS_MAP'),
     ('fs/namei.c', 'do_o_path', 'susfs_open_redirect_spoof_do_sys_openat'),
     ('fs/stat.c', 'vfs_statx', 'ksu_handle_stat'),
+    ('fs/readdir.c', 'SYSCALL_DEFINE3:old_readdir', 'buf.sb = fd_file(f)->f_inode->i_sb;'),
+    ('fs/readdir.c', 'SYSCALL_DEFINE3:getdents', 'buf.sb = fd_file(f)->f_inode->i_sb;'),
+    ('fs/readdir.c', 'SYSCALL_DEFINE3:getdents64', 'buf.sb = fd_file(f)->f_inode->i_sb;'),
+    ('fs/readdir.c', 'COMPAT_SYSCALL_DEFINE3:old_readdir', 'buf.sb = fd_file(f)->f_inode->i_sb;'),
+    ('fs/readdir.c', 'COMPAT_SYSCALL_DEFINE3:getdents', 'buf.sb = fd_file(f)->f_inode->i_sb;'),
+    # placed by named rules on 6.18 only
+    ('fs/namei.c', 'lookup_one_qstr_excl', 'bool found_sus_path = false;', '6.18'),
+    ('fs/namei.c', 'vfs_readlink', 'susfs_open_redirect_spoof_vfs_readlink', '6.18'),
+    ('fs/stat.c', 'vfs_getattr_nosec', 'susfs_sus_kstat_spoof_generic_fillattr', '6.18'),
+    ('fs/stat.c', 'vfs_fstat', 'ksu_handle_vfs_fstat', '6.18'),
 ]
 
 
@@ -83,7 +96,11 @@ def definition_span(clean, name):
     from a prototype (`;` follows) and from a call site (`;`, `)` or `,` follows),
     without caring whether the brace is on its own line.
     """
-    for m in re.finditer(r'\b' + re.escape(name) + r'\s*\(', clean):
+    macro, _, arg = name.partition(':')
+    pat = r'\b' + re.escape(macro) + r'\s*\('
+    if arg:
+        pat += r'(?=\s*' + re.escape(arg) + r'\s*,)'
+    for m in re.finditer(pat, clean):
         i, depth = m.end() - 1, 0
         while i < len(clean):
             if clean[i] == '(':
@@ -129,7 +146,10 @@ def main():
         sys.exit(__doc__)
     root = sys.argv[1].rstrip('/')
     bad, checked = [], 0
-    for path, func, needle in SITES:
+    kv = os.environ.get('KERNEL_VER', '')
+    for path, func, needle, *only in SITES:
+        if only and only[0] != kv:
+            continue
         try:
             raw = io.open(root + '/' + path, encoding='utf-8', errors='replace').read()
         except IOError:
@@ -137,7 +157,7 @@ def main():
         if needle not in raw:
             continue
         clean = strip_noise(raw)
-        names = [func, 'ph_' + func]
+        names = [func] if ':' in func else [func, 'ph_' + func]
         spans = [(n, definition_span(clean, n)) for n in names]
         found = [(n, sp) for n, sp in spans if sp]
         if not found:
