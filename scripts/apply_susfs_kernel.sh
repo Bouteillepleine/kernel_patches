@@ -165,6 +165,7 @@ fs/Makefile:1               the susfs.o line; 6.18's obj-y list ends in file_att
 fs/namei.c:3                found_sus_path in lookup_one_qstr_excl(); 6.18 declares dir bare and assigns it later
 fs/namei.c:5                the sus_path retry in lookup_one_qstr_excl(); 6.18 moved the -ENOENT/-EEXIST checks into it under found:
 fs/namei.c:8                the sus_path drop in lookup_fast()'s ref-walk branch; 6.18 d_revalidate() takes the parent inode and name
+fs/namei.c:18               OPEN_REDIRECT in do_o_path(); ghost_o_path.patch guards the same `if (!error) {`
 fs/namei.c:22               OPEN_REDIRECT in vfs_readlink(); 6.18 readlink_copy() takes a length and cached links return early
 fs/open.c:2                 the susfs extern block; anchored after access_override_creds(), which 6.18 rewrote
 fs/readdir.c:5              buf.sb in old_readdir; every 6.18 readdir syscall tests fd_empty(f), not !fd_file(f)

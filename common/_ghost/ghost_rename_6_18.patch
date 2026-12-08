@@ -1,0 +1,19 @@
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -5392,6 +5392,16 @@ int do_renameat2(int olddfd, struct filename *from, int newdfd,
+ 	error = PTR_ERR(old_dentry);
+ 	if (IS_ERR(old_dentry))
+ 		goto exit3;
++	{
++		extern bool ghost_hidden_path(const struct path *gp);
++		struct path gpath = { .mnt = old_path.mnt, .dentry = old_dentry };
++
++		/* an absent source answers -ENOENT from the lookup above */
++		if (ghost_hidden_path(&gpath)) {
++			error = -ENOENT;
++			goto exit4;
++		}
++	}
+ 	new_dentry = lookup_one_qstr_excl(&new_last, new_path.dentry,
+ 					  lookup_flags | target_flags);
+ 	error = PTR_ERR(new_dentry);

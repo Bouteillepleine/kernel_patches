@@ -1,0 +1,39 @@
+--- a/fs/namespace.c
++++ b/fs/namespace.c
+@@ -5581,12 +5581,14 @@ static int do_statmount(struct kstatmount *s, u64 mnt_id, u64 mnt_ns_id,
+ 	struct mount *m;
+ 	int err;
+ 
++	extern bool ghost_hidden_mount(struct vfsmount *mnt);
++
+ 	/* Has the namespace already been emptied? */
+ 	if (mnt_ns_id && mnt_ns_empty(ns))
+ 		return -ENOENT;
+ 
+ 	s->mnt = lookup_mnt_in_ns(mnt_id, ns);
+-	if (!s->mnt)
++	if (!s->mnt || ghost_hidden_mount(s->mnt))
+ 		return -ENOENT;
+ 
+ 	err = grab_requested_root(ns, &s->root);
+@@ -5853,6 +5855,8 @@ static ssize_t do_listmount(struct klistmount *kls, bool reverse)
+ 	struct mount *r, *first;
+ 	ssize_t ret;
+ 
++	extern bool ghost_hidden_mount(struct vfsmount *mnt);
++
+ 	rwsem_assert_held(&namespace_sem);
+ 
+ 	ret = grab_requested_root(ns, &kls->root);
+@@ -5895,6 +5899,11 @@ static ssize_t do_listmount(struct klistmount *kls, bool reverse)
+ 	for (ret = 0, r = first; r && nr_mnt_ids; r = listmnt_next(r, reverse)) {
+ 		if (r->mnt_id_unique == mnt_parent_id)
+ 			continue;
++		/* Dropped before the id is emitted, so statmount is never asked about it.
++		 * The three show handlers in fs/proc_namespace.c skip the same mount with
++		 * SEQ_SKIP; these two syscalls read the rbtree directly and reach none. */
++		if (ghost_hidden_mount(&r->mnt))
++			continue;
+ 		if (!is_path_reachable(r, r->mnt.mnt_root, &orig))
+ 			continue;
+ 		*mnt_ids = r->mnt_id_unique;

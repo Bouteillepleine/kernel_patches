@@ -1,0 +1,28 @@
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -4278,8 +4278,24 @@ static struct dentry *filename_create(int dfd, struct filename *name,
+ 	inode_lock_nested(path->dentry->d_inode, I_MUTEX_PARENT);
+ 	dentry = lookup_one_qstr_excl(&last, path->dentry,
+ 				      reval_flag | create_flags);
+-	if (IS_ERR(dentry))
++	if (IS_ERR(dentry)) {
++		/* 6.15+ answers -EEXIST from inside lookup_one_qstr_excl() and has
++		 * already dropped the positive dentry, so look it up again: the
++		 * parent is locked, so it is still there. */
++		if (PTR_ERR(dentry) == -EEXIST) {
++			extern bool ghost_hidden_path(const struct path *gp);
++			struct dentry *gd = d_lookup(path->dentry, &last);
++
++			if (gd) {
++				struct path gpath = { .mnt = path->mnt, .dentry = gd };
++
++				if (d_is_positive(gd) && ghost_hidden_path(&gpath))
++					dentry = ERR_PTR(error ? error : -EACCES);
++				dput(gd);
++			}
++		}
+ 		goto unlock;
++	}
+ 
+ 	if (unlikely(error))
+ 		goto fail;

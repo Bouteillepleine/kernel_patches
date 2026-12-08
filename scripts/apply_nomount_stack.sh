@@ -41,7 +41,7 @@
 #   KSU_FOLDER                    KernelSU tree                    [hook, all]
 #   GITHUB_WORKSPACE              scratch for the engine clone     [hookless, all]
 #   GITHUB_ENV                    to export NMVER                  [record-version]
-#   KERNEL_VER                    5.10|5.15|6.1|6.6|6.12  [optional; cross-checked
+#   KERNEL_VER                    5.10|5.15|6.1|6.6|6.12|6.18  [optional; cross-checked
 #                                 against COMMON_KERNEL_FOLDER/Makefile and, if it
 #                                 disagrees, the run FAILS rather than guessing]
 #   NOMOUNT_REF                   NoMount-Suite branch, default main [hookless]
@@ -86,7 +86,7 @@ shift
 # a file that dry-runs perfectly and then fails to compile. Others are worse:
 # they would apply and be wrong.
 # ---------------------------------------------------------------------------
-resolve_kv() { # resolve_kv [hookless] -- 6.18 carries the hookless engine only
+resolve_kv() {
     local mk="$COMMON_KERNEL_FOLDER/Makefile" v p
     [ -f "$mk" ] || die "no $mk -- COMMON_KERNEL_FOLDER is not a kernel tree"
     v="$(sed -n 's/^VERSION[[:space:]]*=[[:space:]]*\([0-9]\+\).*/\1/p' "$mk" | head -n1)"
@@ -94,9 +94,8 @@ resolve_kv() { # resolve_kv [hookless] -- 6.18 carries the hookless engine only
     [ -n "$v" ] && [ -n "$p" ] || die "cannot read VERSION/PATCHLEVEL from $mk"
     KV="$v.$p"
     case "$KV" in
-    5.10 | 5.15 | 6.1 | 6.6 | 6.12) ;;
-    6.18) [ "${1:-}" = hookless ] || die "kernel 6.18 has the hookless engine only; the hook, pathhide and ghost families have no 6.18 variants" ;;
-    *) die "kernel $KV is not one of 5.10 5.15 6.1 6.6 6.12 -- refusing to guess which variants it wants" ;;
+    5.10 | 5.15 | 6.1 | 6.6 | 6.12 | 6.18) ;;
+    *) die "kernel $KV is not one of 5.10 5.15 6.1 6.6 6.12 6.18 -- refusing to guess which variants it wants" ;;
     esac
     if [ -n "${KERNEL_VER:-}" ] && [ "$KERNEL_VER" != "$KV" ]; then
         die "KERNEL_VER='$KERNEL_VER' but $mk says '$KV'. One of them is wrong, and the variant tables below are keyed on it."
@@ -728,7 +727,7 @@ verify_hook() {
     infn "$d/security/selinux/hooks.c" '^static int selinux_inode_setxattr' ':ksu:'         "_hook: selinux_inode_setxattr() has no hidden-type guard -- setxattr(security.selinux) then tells an unprivileged caller apart 'type not in policy' (-EINVAL) from 'type exists, denied' (-EACCES), which is a probe for the hidden types"
     # 6.12 renamed the process-attr hook; every older tree still has setprocattr.
     case "$KERNEL_VER" in
-    6.12)
+    6.12 | 6.18)
         infn "$d/security/selinux/hooks.c" '^static int selinux_lsm_setattr' ':ksu:'         "_hook: selinux_lsm_setattr() has no hidden-type guard"
         ;;
     *)
@@ -957,9 +956,9 @@ verify_pathhide() {
     infn "$d/mm/mincore.c" '^static long do_mincore' 'pathhide_match_file'         "_pathhide: the mincore(2) guard is not inside do_mincore(). It has to sit before can_do_mincore(), which answers resident-for-everything by memset for a file the caller cannot write."
     infn "$d/fs/proc/task_mmu.c" '^void task_mem' 'pathhide_hidden_vm_pages'         "_pathhide: the VmSize/VmPeak deduction is not inside task_mem() -- summing the visible maps ranges against VmSize is exact arithmetic, which is what makes it worth closing while RSS is deliberately left alone"
     infn "$d/fs/proc/task_mmu.c" '^unsigned long task_statm' 'pathhide_hidden_vm_pages'         "_pathhide: the statm size deduction is not inside task_statm()"
-    # PAGEMAP_SCAN landed in 6.7, so only 6.12 has a second residency window.
+    # PAGEMAP_SCAN landed in 6.7, so only 6.12 and 6.18 have a second residency window.
     case "$KERNEL_VER" in
-    6.12)
+    6.12 | 6.18)
         infn "$d/fs/proc/task_mmu.c" '^static int pagemap_scan_test_walk' 'pathhide_match_file'         "_pathhide: the PAGEMAP_SCAN guard is not inside pagemap_scan_test_walk() -- the ioctl is a second residency window onto the same vma"
         ;;
     esac
@@ -1010,11 +1009,13 @@ verify_ghost() {
     # an OP15 answering ENOTDIR for a hidden path where an absent one answers
     # ENOENT -- one syscall, no privilege, open after every other guard closed.
     infn "$d/fs/namei.c" '^static int path_parentat' 'unlikely(err == -ENOTDIR)'         "_ghost: the ENOTDIR guard is not inside path_parentat() -- mkdirat/mknodat/symlinkat/unlinkat/renameat reach -ENOTDIR through there and through nothing else this patch set guards"
-    infn "$d/fs/namei.c" '^static struct dentry \*filename_create' 'error = err2 ? err2 : -EACCES'         "_ghost: the create guard is not inside filename_create(), or it went back to masking only on a read-only mount. mkdirat/mknodat/symlinkat/linkat all reach -EEXIST through here before may_create() runs, so a hidden name has to answer what an absent one would: err2 when the mount is read-only, -EACCES otherwise."
+    local create_needle='error = err2 ? err2 : -EACCES'
+    [ "$KERNEL_VER" != 6.18 ] || create_needle='dentry = ERR_PTR(error ? error : -EACCES)'
+    infn "$d/fs/namei.c" '^static struct dentry \*filename_create' "$create_needle"         "_ghost: the create guard is not inside filename_create(), or it went back to masking only on a read-only mount. mkdirat/mknodat/symlinkat/linkat all reach -EEXIST through here before may_create() runs, so a hidden name has to answer what an absent one would: err2 when the mount is read-only, -EACCES otherwise."
     infn "$d/fs/namei.c" '^(static )?int do_linkat' 'ghost_hidden_path(&old_path)'         "_ghost: the link(2) guard is not inside do_linkat()"
     infn "$d/fs/open.c" '^int do_fchownat' 'ghost_hidden_path(&path))'         "_ghost: the chown(2) guard is not inside do_fchownat()"
     infn "$d/fs/stat.c" '^static int do_readlinkat' 'ghost_hidden_path(&path))'         "_ghost: the readlink(2) guard is not inside do_readlinkat() -- it returns the hidden symlink's target where an absent path answers ENOENT"
-    infn "$d/fs/open.c" '^static long do_faccessat' 'unlikely(ghost_hidden_path(&path))'         "_ghost: the access(2) guard is not inside do_faccessat(), or it is gated on the mode again. It used to fire only for MAY_WRITE, so access(F_OK) and access(R_OK) reported the hidden path as present while access(W_OK) answered ENOENT -- one syscall, two answers, and only one of them what an absent path gives."
+    infn "$d/fs/open.c" '^static (long|int) do_faccessat' 'unlikely(ghost_hidden_path(&path))'         "_ghost: the access(2) guard is not inside do_faccessat(), or it is gated on the mode again. It used to fire only for MAY_WRITE, so access(F_OK) and access(R_OK) reported the hidden path as present while access(W_OK) answered ENOENT -- one syscall, two answers, and only one of them what an absent path gives."
     # The stat family is the plainest existence oracle there is, and it was the
     # one surface with no guard at all: lstat/statx handed back full metadata for
     # a path whose getxattr/listxattr already answered ENOENT. vfs_statx() is the
@@ -1027,9 +1028,12 @@ verify_ghost() {
     # All four wrappers or none -- ghost_xattr*.patch's header argues at length
     # that a partial cloak carries every risk and closes nothing, and three of
     # the four bodies are character-identical below `retry:`.
-    local w
-    for w in path_setxattr path_getxattr path_listxattr path_removexattr; do
-        infn "$d/fs/xattr.c" "^static (ssize_t|int) $w\(" 'ghost_hidden_path(&path))'             "_ghost: fs/xattr.c has no guard inside $w() -- the xattr family is all four wrappers or none"
+    # 6.18 resolves all four through filename_*xattr(), which the *xattrat
+    # syscalls and io_uring share; filename_listxattr has `static` on its own line.
+    local w xw="path_setxattr path_getxattr path_listxattr path_removexattr"
+    [ "$KERNEL_VER" != 6.18 ] || xw="filename_setxattr filename_getxattr filename_listxattr filename_removexattr"
+    for w in $xw; do
+        infn "$d/fs/xattr.c" "^(static )?(ssize_t|int) $w\(" 'ghost_hidden_path(&path))'             "_ghost: fs/xattr.c has no guard inside $w() -- the xattr family is all four wrappers or none"
     done
     n=$(grep -c 'ghost_hidden_path' "$d/fs/xattr.c" 2>/dev/null || echo 0)
     [ "$n" -eq 8 ] || die "_ghost: fs/xattr.c has $n ghost_hidden_path references, expected 8 (one extern + one call per wrapper)"
@@ -1398,7 +1402,7 @@ do_hook() {
     # apply_first_of() for why "first that applies" is not good enough here.
     local REQ_SFS REQ_ATTR REQ_AUDIT
     case "$KERNEL_VER" in
-    6.6 | 6.12)
+    6.6 | 6.12 | 6.18)
         REQ_SFS=hide_selinux_selinuxfs_6_12.patch
         REQ_AUDIT=quiet_selinux_audit.patch
         ;;
@@ -1408,7 +1412,7 @@ do_hook() {
         ;;
     esac
     case "$KERNEL_VER" in
-    6.12) REQ_ATTR=hide_selinux_attr_6_12.patch ;;
+    6.12 | 6.18) REQ_ATTR=hide_selinux_attr_6_12.patch ;;
     # 6.6 carries the mnt_idmap-era selinux_inode_setxattr() that the 6.12 hunk
     # guards, but still the 6.6-shaped selinux_setprocattr(). It used to take the
     # setprocattr-ONLY fallback, which left setxattr(security.selinux) uncovered
@@ -1433,11 +1437,14 @@ do_hook() {
         "$HOOK/hide_selinux_attr_6_12.patch" "$HOOK/hide_selinux_attr_6_6.patch"         "$HOOK/hide_selinux_attr_5_10.patch" "$HOOK/hide_selinux_attr.patch"
     apply_first_of avc-audit "$REQ_AUDIT" \
         "$HOOK/quiet_selinux_audit.patch" "$HOOK/quiet_selinux_audit_legacy.patch"
-    # One variant covers every version this family supports. It anchors on the
-    # tail of security_compute_av_user(), which is byte-identical from 5.10 to
-    # 6.12 -- only the function's signature differs across them, and that is not
-    # in the hunk.
-    apply_or_die "$HOOK/mask_dirty_sepolicy_edges.patch"
+    # It anchors on the tail of security_compute_av_user(), which is
+    # byte-identical from 5.10 to 6.12 -- only the function's signature differs
+    # across them, and that is not in the hunk. 6.18 added the neveraudit
+    # clear after `out:`, which is the hunk's trailing context.
+    local REQ_EDGES=mask_dirty_sepolicy_edges.patch
+    [ "$KERNEL_VER" != 6.18 ] || REQ_EDGES=mask_dirty_sepolicy_edges_6_18.patch
+    apply_first_of sepolicy-edges "$REQ_EDGES" \
+        "$HOOK/mask_dirty_sepolicy_edges.patch" "$HOOK/mask_dirty_sepolicy_edges_6_18.patch"
     if [ "${SUSFS_ON:-}" = true ]; then
         seqno_mark deferred
         echo "  deferred: fix_selinux_seqno (SUSFS rewrites rules.c; the seqno step owns it afterwards)"
@@ -1510,7 +1517,10 @@ do_pathhide() {
     else
         apply_or_die "$PH/pathhide_${KERNEL_VER}_integration.patch"
     fi
-    apply_or_die "$PH/pathhide_mapfiles_${KERNEL_VER}_integration.patch"
+    # proc_map_files_readdir() and its lookup are unchanged from 6.12 to 6.18.
+    local MAPF_KV="$KERNEL_VER"
+    [ "$KERNEL_VER" != 6.18 ] || MAPF_KV=6.12
+    apply_or_die "$PH/pathhide_mapfiles_${MAPF_KV}_integration.patch"
     # Dropping a vma's line from maps leaves the mapping itself in place, so the
     # gap stays readable through pagemap, mincore(2) and the accounting-derived
     # counters (VmSize/VmPeak/statm) -- none of which the maps cloak touches.
@@ -1608,7 +1618,24 @@ do_ghost() {
     normalise "$GH"/*.patch
 
     local REQ_XATTR REQ_LINKAT REQ_CHMOD REQ_UNIXSOCK REQ_MOUNTINFO REQ_GETPRIO
+    local REQ_TRACER=ghost_tracerpid.patch REQ_CREATE=ghost_create.patch
     case "$KERNEL_VER" in
+    # 6.18 moved the path xattr syscalls onto filename_*xattr() (shared with the
+    # *xattrat syscalls and io_uring), put a SOCK_COREDUMP arm ahead of the
+    # sun_path lookup in unix_find_bsd(), prints "device " before the devname
+    # branch in show_vfsstat(), and reads ptrace_parent() under rcu_read_lock()
+    # at the top of task_state(). filename_create() no longer sees the positive
+    # dentry at all: lookup_one_qstr_excl() answers -EEXIST itself.
+    6.18)
+        REQ_XATTR=ghost_xattr_6_18.patch
+        REQ_LINKAT=ghost_linkat_5_15.patch
+        REQ_CHMOD=ghost_chmod.patch
+        REQ_UNIXSOCK=ghost_unixsock_6_18.patch
+        REQ_MOUNTINFO=ghost_mountinfo_6_18.patch
+        REQ_GETPRIO=ghost_getpriority.patch
+        REQ_TRACER=ghost_tracerpid_6_18.patch
+        REQ_CREATE=ghost_create_6_18.patch
+        ;;
     6.12)
         REQ_XATTR=ghost_xattr_6_12.patch
         REQ_LINKAT=ghost_linkat_5_15.patch
@@ -1664,7 +1691,7 @@ do_ghost() {
 
     apply_or_die "$GH/ghost_o_path.patch"
     apply_first_of ghost-xattr "$REQ_XATTR" \
-        "$GH/ghost_xattr_6_12.patch" "$GH/ghost_xattr_5_15.patch" "$GH/ghost_xattr.patch"
+        "$GH/ghost_xattr_6_18.patch" "$GH/ghost_xattr_6_12.patch" "$GH/ghost_xattr_5_15.patch" "$GH/ghost_xattr.patch"
     apply_first_of ghost-linkat "$REQ_LINKAT" \
         "$GH/ghost_linkat_5_15.patch" "$GH/ghost_linkat.patch"
     # One file, 5.10 through 6.12: the guards sit in path_lookupat() and
@@ -1693,7 +1720,8 @@ do_ghost() {
     apply_first_of ghost-getpriority "$REQ_GETPRIO" \
         "$GH/ghost_getpriority.patch" "$GH/ghost_getpriority_5_10.patch"
     # TracerPid of a root-traced task reads 0 to a hidden caller (DD's crash_dump probe on init).
-    apply_or_die "$GH/ghost_tracerpid.patch"
+    apply_first_of ghost-tracerpid "$REQ_TRACER" \
+        "$GH/ghost_tracerpid.patch" "$GH/ghost_tracerpid_6_18.patch"
     # The abstract-socket guard. A hidden @name answers -ECONNREFUSED, which is
     # what an app already gets when nothing is listening, so a service that is
     # spoofed as stopped cannot be caught still holding its control socket.
@@ -1726,7 +1754,7 @@ do_ghost() {
     # EACCES where an absent name answers ENOENT (measured on OP15). The guard
     # gives the ENOENT.
     apply_first_of ghost-unixsock "$REQ_UNIXSOCK" \
-        "$GH/ghost_unixsock.patch" "$GH/ghost_unixsock_5_15.patch" "$GH/ghost_unixsock_5_10.patch"
+        "$GH/ghost_unixsock_6_18.patch" "$GH/ghost_unixsock.patch" "$GH/ghost_unixsock_5_15.patch" "$GH/ghost_unixsock_5_10.patch"
     # The mount-table guard. A hook framework's dex2oat/app_process bind is the
     # one real mount the mountless posture keeps by design (absorb declines it:
     # dropping it breaks dexopt), and it is rooted at /adb/modules/... . An app
@@ -1744,7 +1772,7 @@ do_ghost() {
     # 5.10 through 6.6 built green with no mountinfo, /proc/mounts or mountstats
     # guard at all, and nothing said so. That is 73 of the 84 a16 configs.
     apply_first_of ghost-mountinfo "$REQ_MOUNTINFO" \
-        "$GH/ghost_mountinfo_6_12.patch" "$GH/ghost_mountinfo_5_10.patch"
+        "$GH/ghost_mountinfo_6_18.patch" "$GH/ghost_mountinfo_6_12.patch" "$GH/ghost_mountinfo_5_10.patch"
     # The same mount, through the syscalls that reach none of those three handlers.
     # statmount(2)/listmount(2) are 6.8 and newer and walk the namespace rbtree in
     # kernel code, so the SEQ_SKIP guard above is simply not on their path. Measured
@@ -1754,7 +1782,12 @@ do_ghost() {
     # do_listmount() drops the mount before its id is emitted and do_statmount()
     # answers -ENOENT, the same as for an id that never existed. Optional because
     # nothing below 6.8 has the syscalls for the anchors to fit.
-    apply_optional "$GH/ghost_statmount_6_12.patch"
+    # 6.18 has the syscalls on every tree, so its variant is not optional.
+    if [ "$KERNEL_VER" = 6.18 ]; then
+        apply_or_die "$GH/ghost_statmount_6_18.patch"
+    else
+        apply_optional "$GH/ghost_statmount_6_12.patch"
+    fi
     # statfs(2)/statfs64(2) and their fstatfs forms all reach vfs_statfs(), which
     # is byte-identical from 5.10 to 6.12. Every other ghost surface answers
     # ENOENT for a hidden path while this one handed back a real f_type and
@@ -1772,7 +1805,8 @@ do_ghost() {
     # each, 5.10 through 6.12.
     apply_or_die "$GH/ghost_access.patch"
     apply_or_die "$GH/ghost_open.patch"
-    apply_or_die "$GH/ghost_create.patch"
+    apply_first_of ghost-create "$REQ_CREATE" \
+        "$GH/ghost_create.patch" "$GH/ghost_create_6_18.patch"
     apply_or_die "$GH/ghost_build_integration.patch"
     # stat(2) family -- the plainest existence oracle there is, and the last
     # surface that had no guard at all. Three shapes: 5.10/5.15 resolve with
@@ -1782,19 +1816,20 @@ do_ghost() {
     # path_put -- so each guard puts the path itself rather than falling through.
     local REQ_STATX
     case "$KERNEL_VER" in
+    6.18) REQ_STATX=ghost_statx_6_18.patch ;;
     6.12) REQ_STATX=ghost_statx_6_12.patch ;;
     6.6 | 6.1) REQ_STATX=ghost_statx_6_1.patch ;;
     5.15 | 5.10) REQ_STATX=ghost_statx_5_10.patch ;;
     esac
     apply_first_of ghost-statx "$REQ_STATX" \
-        "$GH/ghost_statx_6_12.patch" "$GH/ghost_statx_6_1.patch" \
+        "$GH/ghost_statx_6_18.patch" "$GH/ghost_statx_6_12.patch" "$GH/ghost_statx_6_1.patch" \
         "$GH/ghost_statx_5_10.patch"
     # readlink(2). Two shapes: 6.12 resolves through filename_lookup() and owns a
     # struct filename the guard has to putname(); everything older goes through
     # user_path_at_empty() and has only the path to drop.
     local REQ_READLINK
     case "$KERNEL_VER" in
-    6.12) REQ_READLINK=ghost_readlink_6_12.patch ;;
+    6.12 | 6.18) REQ_READLINK=ghost_readlink_6_12.patch ;;
     *) REQ_READLINK=ghost_readlink_5_10.patch ;;
     esac
     apply_first_of ghost-readlink "$REQ_READLINK" \
@@ -1807,12 +1842,15 @@ do_ghost() {
     # return matches that without performing the rename, so RENAME_NOREPLACE
     # onto a hidden target still answers -EEXIST. Same trade as filename_create.
     local REQ_RENAME
+    # 6.18's lookup_one_qstr_excl() answers -ENOENT for an absent source itself,
+    # so its guard sets the errno rather than inheriting it.
     case "$KERNEL_VER" in
     5.10) REQ_RENAME=ghost_rename_5_10.patch ;;
+    6.18) REQ_RENAME=ghost_rename_6_18.patch ;;
     *) REQ_RENAME=ghost_rename_5_15.patch ;;
     esac
     apply_first_of ghost-rename "$REQ_RENAME" \
-        "$GH/ghost_rename_5_10.patch" "$GH/ghost_rename_5_15.patch"
+        "$GH/ghost_rename_5_10.patch" "$GH/ghost_rename_5_15.patch" "$GH/ghost_rename_6_18.patch"
     # unlink(2) and rmdir(2). The lookup finds the hidden dentry and
     # vfs_unlink()/vfs_rmdir() answer EACCES (or EISDIR/ENOTDIR through the
     # trailing-slash test), where an absent name answers ENOENT. The guard sits
@@ -1820,13 +1858,14 @@ do_ghost() {
     # the lines around the unlink lookup differ between 5.10, 5.15/6.1, 6.6 and 6.12.
     local REQ_REMOVE
     case "$KERNEL_VER" in
+    6.18) REQ_REMOVE=ghost_remove_6_18.patch ;;
     6.12) REQ_REMOVE=ghost_remove_6_12.patch ;;
     6.6) REQ_REMOVE=ghost_remove_6_6.patch ;;
     6.1 | 5.15) REQ_REMOVE=ghost_remove_5_15.patch ;;
     5.10) REQ_REMOVE=ghost_remove_5_10.patch ;;
     esac
     apply_first_of ghost-remove "$REQ_REMOVE" \
-        "$GH/ghost_remove_6_12.patch" "$GH/ghost_remove_6_6.patch" \
+        "$GH/ghost_remove_6_18.patch" "$GH/ghost_remove_6_12.patch" "$GH/ghost_remove_6_6.patch" \
         "$GH/ghost_remove_5_15.patch" "$GH/ghost_remove_5_10.patch"
     verify_ghost
     echo "::endgroup::"
@@ -1865,7 +1904,7 @@ all)
     ;;
 hookless)
     need GITHUB_WORKSPACE COMMON_KERNEL_FOLDER
-    resolve_kv hookless
+    resolve_kv
     do_hookless
     ;;
 record-version)
@@ -1920,7 +1959,7 @@ ghost)
     ;;
 verify)
     need COMMON_KERNEL_FOLDER
-    if [ "$*" = hookless ]; then resolve_kv hookless; else resolve_kv; fi
+    resolve_kv
     do_verify "$@"
     ;;
 assert-config)
