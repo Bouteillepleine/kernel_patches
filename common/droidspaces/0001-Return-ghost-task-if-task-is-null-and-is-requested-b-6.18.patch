@@ -1,0 +1,75 @@
+From 0a6268bd4ab1e36b117af859532482c06fd80827 Mon Sep 17 00:00:00 2001
+From: fatalcoder524 <11532648+fatalcoder524@users.noreply.github.com>
+Date: Fri, 24 Apr 2026 19:07:41 +0530
+Subject: [PATCH] Return ghost task if task is null and is requested by
+ oplus_bsp_midas
+
+6.18 refit: __module_address() under rcu_read_lock() as 6.15+ requires,
+init_ghost_task() static, comm copied with strscpy() so it stays
+NUL-terminated.
+
+Signed-off-by: fatalcoder524 <11532648+fatalcoder524@users.noreply.github.com>
+---
+diff --git a/kernel/pid.c b/kernel/pid.c
+--- a/kernel/pid.c
++++ b/kernel/pid.c
+@@ -46,6 +46,7 @@
+ #include <linux/seqlock.h>
+ #include <net/sock.h>
+ #include <uapi/linux/pidfd.h>
++#include <linux/module.h>
+ 
+ struct pid init_struct_pid = {
+ 	.count		= REFCOUNT_INIT(1),
+@@ -89,6 +90,19 @@
+ };
+ EXPORT_SYMBOL_GPL(init_pid_ns);
+ 
++static struct task_struct ghost_task;
++static bool ghost_task_ready;
++
++static void __init init_ghost_task(void)
++{
++	memcpy(&ghost_task, &init_task, sizeof(struct task_struct));
++	strscpy(ghost_task.comm, "ghost-task-sentinel", TASK_COMM_LEN);
++	ghost_task.pid = -1;
++	ghost_task.tgid = -1;
++	refcount_set(&ghost_task.usage, 1000);
++	ghost_task_ready = true;
++}
++
+ static  __cacheline_aligned_in_smp DEFINE_SPINLOCK(pidmap_lock);
+ seqcount_spinlock_t pidmap_lock_seq = SEQCNT_SPINLOCK_ZERO(pidmap_lock_seq, &pidmap_lock);
+ 
+@@ -437,7 +451,22 @@
+ 
+ struct task_struct *find_task_by_vpid(pid_t vnr)
+ {
+-	return find_task_by_pid_ns(vnr, task_active_pid_ns(current));
++	struct task_struct *task;
++	struct module *mod;
++	unsigned long caller_ip = _RET_IP_;
++	bool midas;
++
++	task = find_task_by_pid_ns(vnr, task_active_pid_ns(current));
++	if (likely(task))
++		return task;
++
++	rcu_read_lock();
++	mod = __module_address(caller_ip);
++	midas = mod && !strcmp(mod->name, "oplus_bsp_midas");
++	rcu_read_unlock();
++	if (midas)
++		return ghost_task_ready ? &ghost_task : &init_task;
++	return NULL;
+ }
+ EXPORT_SYMBOL_GPL(find_task_by_vpid);
+ 
+@@ -801,6 +830,7 @@
+ 
+ void __init pid_idr_init(void)
+ {
++	init_ghost_task();
+ 	/* Verify no one has done anything silly: */
+ 	BUILD_BUG_ON(PID_MAX_LIMIT >= PIDNS_ADDING);
+ 
