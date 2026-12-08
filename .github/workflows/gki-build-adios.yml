@@ -4,7 +4,7 @@ name: 🧩 GKI KMI-verify ADIOS patch
 # experimental/adios_ioscheduler_<K>.patch the OnePlus builders pick for that
 # kernel, applied the way they apply it. Fails unless vmlinux.symvers and
 # Module.symvers come out byte-identical and ADIOS is linked in. CRCs are derived
-# from types (genksyms up to 6.6, gendwarfksyms on 6.12), so the lto=none the
+# from types (genksyms up to 6.6, gendwarfksyms on 6.12 and 6.18), so the lto=none the
 # runner needs does not move them.
 #
 # Pushes that touch the ADIOS patches run it too, on any branch including main,
@@ -16,7 +16,7 @@ on:
       versions:
         description: 'comma-separated android<A>-<K> KMI branches'
         required: true
-        default: 'android12-5.10,android13-5.10,android13-5.15,android14-5.15,android14-6.1,android15-6.6,android16-6.12'
+        default: 'android12-5.10,android13-5.10,android13-5.15,android14-5.15,android14-6.1,android15-6.6,android16-6.12,android17-6.18'
   push:
     paths:
       - 'experimental/adios_ioscheduler_*.patch'
@@ -30,7 +30,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ALL_KMI: 'android12-5.10,android13-5.10,android13-5.15,android14-5.15,android14-6.1,android15-6.6,android16-6.12'
+  ALL_KMI: 'android12-5.10,android13-5.10,android13-5.15,android14-5.15,android14-6.1,android15-6.6,android16-6.12,android17-6.18'
 
 jobs:
   matrix:
@@ -90,7 +90,7 @@ jobs:
           set -euo pipefail
           K="${V#*-}"
           case "$K" in
-            6.12|6.6|6.1|5.15|5.10) P="kp/experimental/adios_ioscheduler_${K}.patch" ;;
+            6.18|6.12|6.6|6.1|5.15|5.10) P="kp/experimental/adios_ioscheduler_${K}.patch" ;;
             *) echo "::error::no ADIOS patch routed for $K"; exit 1 ;;
           esac
           test -f "$P" || { echo "::error::$P missing"; exit 1; }
@@ -207,17 +207,18 @@ jobs:
           echo "ADIOS_DRIFT=${DRIFT:+yes}" >> "$GITHUB_ENV"
           test -f block/adios.c || { echo "::error::block/adios.c missing after patch"; exit 1; }
           # Fuzz is fine as long as every hook still lands where it belongs.
-          GET_DEFAULT=$(awk '/^static struct elevator_type \*elevator_get_default\(/{f=1} f{print} f&&/^}/{exit}' block/elevator.c)
+          # 6.18 picks the default in elevator_set_default().
+          GET_DEFAULT=$(awk '/^(static struct elevator_type \*elevator_get_default|void elevator_set_default)\(/{f=1} f{print} f&&/^}/{exit}' block/elevator.c)
           for want in 'CONFIG_MQ_IOSCHED_DEFAULT_ADIOS' '"adios"' 'mq-deadline'; do
             grep -qF -- "$want" <<< "$GET_DEFAULT" \
-              || { echo "::error::$want not inside elevator_get_default() on $V"; echo "$GET_DEFAULT"; exit 1; }
+              || { echo "::error::$want not inside the default-elevator function on $V"; echo "$GET_DEFAULT"; exit 1; }
           done
           grep -qE '^obj-\$\(CONFIG_MQ_IOSCHED_ADIOS\)[[:space:]]+\+= adios\.o' block/Makefile \
             || { echo "::error::adios.o rule missing from block/Makefile on $V"; exit 1; }
           for c in MQ_IOSCHED_ADIOS MQ_IOSCHED_DEFAULT_ADIOS; do
             grep -q "^config $c\$" block/Kconfig.iosched || { echo "::error::config $c missing on $V"; exit 1; }
           done
-          echo "hooks in place: elevator_get_default(), block/Makefile, block/Kconfig.iosched"
+          echo "hooks in place: default-elevator function, block/Makefile, block/Kconfig.iosched"
           DEF=arch/arm64/configs/gki_defconfig
           if ! grep -q '^CONFIG_MQ_IOSCHED_ADIOS=' "$DEF"; then
             printf 'CONFIG_MQ_IOSCHED_ADIOS=y\nCONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y\n' >> "$DEF"
