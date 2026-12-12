@@ -31,11 +31,11 @@ on:
       builder:
         description: 'builder repo whose manifests define the fleet'
         required: false
-        default: 'Bouteillepleine/OnePlus-ReSukiSu_NMS'
+        default: 'Bouteillepleine/OnePlus-KsuNext_NMS'
       manifest_dir:
         description: 'manifest directory in that repo'
         required: false
-        default: 'manifests/a16'
+        default: 'manifests'
 
 permissions:
   contents: read
@@ -44,8 +44,8 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     env:
-      BUILDER: ${{ github.event.inputs.builder || 'Bouteillepleine/OnePlus-ReSukiSu_NMS' }}
-      MANIFEST_DIR: ${{ github.event.inputs.manifest_dir || 'manifests/a16' }}
+      BUILDER: ${{ github.event.inputs.builder || 'Bouteillepleine/OnePlus-KsuNext_NMS' }}
+      MANIFEST_DIR: ${{ github.event.inputs.manifest_dir || 'manifests' }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v6
@@ -58,8 +58,22 @@ jobs:
           # path="kernel_platform/common" (Qualcomm), and a project carrying
           # <linkfile dest="kernel_platform/common"> (MediaTek). Both are the
           # common kernel; missing the second silently skips ~15 trees.
-          gh api "repos/$BUILDER/contents/$MANIFEST_DIR" --jq '.[] | select(.name|endswith(".xml")) | .download_url' > .verify/urls.txt
+          # No ?ref=, so this reads $BUILDER's DEFAULT branch. That is deliberate
+          # -- the default branch is the live one -- but it means the call breaks
+          # whenever the default moves to a branch with a different manifest
+          # layout. It did: master has flat manifests/*.xml, while the (now dead)
+          # NoMount branch had manifests/a16/, and this job answered a bare
+          # `gh: Not Found (HTTP 404)` for four days. Say which repo and path
+          # failed, so the next time is five minutes and not four days.
+          if ! gh api "repos/$BUILDER/contents/$MANIFEST_DIR" --jq '.[] | select(.name|endswith(".xml")) | .download_url' > .verify/urls.txt; then
+            echo "::error::cannot list '$MANIFEST_DIR' in $BUILDER (default branch). Check how that repo lays its manifests out on its default branch and pass manifest_dir, or point builder at a repo that has them."
+            exit 1
+          fi
           echo "manifests: $(wc -l < .verify/urls.txt)"
+          test -s .verify/urls.txt || {
+            echo "::error::'$MANIFEST_DIR' in $BUILDER holds no .xml manifests, so there is no fleet to verify against and every patch would pass by default."
+            exit 1
+          }
           : > .verify/pairs.raw
           while read -r u; do
             m=$(curl -sfL "$u") || continue

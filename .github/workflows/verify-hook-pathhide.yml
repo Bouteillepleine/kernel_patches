@@ -79,11 +79,11 @@ on:
       builder:
         description: 'builder repo holding the manifests'
         required: false
-        default: 'Bouteillepleine/OnePlus-ReSukiSu_NMS'
+        default: 'Bouteillepleine/OnePlus-KsuNext_NMS'
       manifest_dir:
         description: 'manifest directory in that repo'
         required: false
-        default: 'manifests/a16'
+        default: 'manifests'
 
 permissions:
   contents: read
@@ -146,17 +146,26 @@ jobs:
     outputs:
       map: ${{ steps.map.outputs.map }}
     env:
-      BUILDER: ${{ github.event.inputs.builder || 'Bouteillepleine/OnePlus-ReSukiSu_NMS' }}
-      MANIFEST_DIR: ${{ github.event.inputs.manifest_dir || 'manifests/a16' }}
+      BUILDER: ${{ github.event.inputs.builder || 'Bouteillepleine/OnePlus-KsuNext_NMS' }}
+      MANIFEST_DIR: ${{ github.event.inputs.manifest_dir || 'manifests' }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Map kernel version -> OnePlus tree pair
         id: map
         run: |
           set -euo pipefail
-          gh api "repos/$BUILDER/contents/$MANIFEST_DIR" \
-            --jq '.[] | select(.name|endswith(".xml")) | .download_url' > urls.txt
+          # No ?ref=, so this reads $BUILDER's DEFAULT branch -- see the same
+          # call in verify-patches-oneplus.yml for why that silently broke.
+          if ! gh api "repos/$BUILDER/contents/$MANIFEST_DIR" \
+            --jq '.[] | select(.name|endswith(".xml")) | .download_url' > urls.txt; then
+            echo "::error::cannot list '$MANIFEST_DIR' in $BUILDER (default branch). Check how that repo lays its manifests out on its default branch and pass manifest_dir, or point builder at a repo that has them."
+            exit 1
+          fi
           echo "manifests: $(wc -l < urls.txt)"
+          test -s urls.txt || {
+            echo "::error::'$MANIFEST_DIR' in $BUILDER holds no .xml manifests, so there is no fleet to resolve trees from."
+            exit 1
+          }
 
           # One line per manifest: <base>|<common_name>|<common_rev>|<mod_name>|<mod_rev>
           # The common kernel is the project at path="kernel_platform/common"
