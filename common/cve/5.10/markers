@@ -2,3 +2,6 @@
 0914-CVE-2026-98260|fs/exec.c|fixed|^static void posixtimer_exec\(
 0915-CVE-2026-99491|drivers/hid/wacom_wac.c|fixed|wacom_report_touch_mute\(
 0916-CVE-2026-99490|drivers/hid/wacom_wac.c|fixed|pen = rcu_dereference\(wacom->shared->pen\)
+0021-CVE-2026-43499|kernel/locking/rtmutex.c|fixed|struct task_struct \*waiter_task = waiter->task;
+0901-CVE-2026-64469|drivers/android/binder.c|fixed|^\ttarget_proc = t->to_proc;$
+0913-CVE-2026-64560|kernel/time/posix-cpu-timers.c|fixed|^static struct task_struct \*timer_lock_sighand\(
