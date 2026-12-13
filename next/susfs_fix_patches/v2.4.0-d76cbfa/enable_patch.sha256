@@ -1,0 +1,8 @@
+# sha256 of kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch this set fits.
+# Split from v2.4.0-20e26d2 on 2026-12-13. susfs d76cbfa moved the argv helper
+# into kernel/runtime/ksud.h as static inline ksu_get_user_arg_ptr() and deleted
+# the static get_user_arg_ptr() from ksud_integration.c. fix_sucompat.c.patch and
+# ksu_toolkit.patch here call the new name; the 20e26d2 set keeps the old one for
+# the five earlier enable patches it declares, which still define the old helper.
+# One set cannot serve both: either name is an undeclared function under the other.
+c46d1f433d2faad127be0c2fe69c8ad902dbac612db47f5690ab955c83358336  # susfs d76cbfa, 2026-12-13: KernelSU sync + symbol list, BYTE-IDENTICAL on all five gki-* branches so this one line covers every KMI. Renames the pkg_observer fsnotify group and watch_dir; the declaration hunk applies and the ten use sites reject on KSUN's tabs and wrapped initialiser, so fix_pkg_observer.c.patch carries them -- without it the file declares ksu_fsnotify_group and still reads g, which does not compile. The get_user_arg_ptr -> ksu_get_user_arg_ptr rename needs nothing from the root manager: the enable patch defines it static inline in kernel/runtime/ksud.h itself.
