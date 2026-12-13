@@ -32,3 +32,31 @@
  		for_each_process_thread(g, p) {
  			if (uid_eq(task_uid(p), uid) && task_pid_vnr(p)) {
  				niceval = nice_to_rlimit(task_nice(p));
+--- a/block/ioprio.c
++++ b/block/ioprio.c
+@@ -107,6 +107,12 @@
+ 			break;
+ 		case IOPRIO_WHO_USER:
+ 			uid = make_kuid(current_user_ns(), who);
++			{
++				extern bool ghost_uid_task_hidden(u32 guid);
++
++				if (who && ghost_uid_task_hidden(from_kuid(&init_user_ns, uid)))
++					break;	/* concealed: as if idle */
++			}
+ 			if (!uid_valid(uid))
+ 				break;
+ 			if (!who)
+@@ -245,6 +251,12 @@
+ 			break;
+ 		case IOPRIO_WHO_USER:
+ 			uid = make_kuid(current_user_ns(), who);
++			{
++				extern bool ghost_uid_task_hidden(u32 guid);
++
++				if (who && ghost_uid_task_hidden(from_kuid(&init_user_ns, uid)))
++					break;	/* concealed: as if idle */
++			}
+ 			if (!who)
+ 				user = current_user();
+ 			else
