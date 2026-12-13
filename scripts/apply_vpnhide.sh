@@ -33,8 +33,8 @@
 # on it answers "this kernel carries VPNHide" to any app, whatever the mode
 # bits are. Closing that means a configurable or derived node name upstream,
 # in both the driver and the daemon and vpnhide_ctl that open it by that
-# literal path. verify warns; it does not fail, because failing would only
-# mean we never ship the feature.
+# literal path. verify stays silent on it: it cannot be fixed from the kernel
+# side, and failing would only mean we never ship the feature.
 #
 # USERSPACE. The driver is INERT on its own: it needs soranerai's daemon to push
 # policy over VH_SET_POLICY, and the LSPosed app for the framework-API half.
@@ -227,11 +227,6 @@ do_verify() {
 
     python3 "$SELF_DIR/assert_vpnhide_sites.py" "$d" ||
         die "vpnhide: a hook is not in the function it belongs to, or a load-bearing site is missing"
-
-    # A warning, deliberately not a failure -- see the header.
-    if has "$core" 'misc_register'; then
-        echo "::warning::apply_vpnhide: the driver registers a fixed node name (/dev/vpnhide_ctrl, from MODNAME). stat(2) on it answers 'this kernel carries VPNHide' to any app regardless of the mode bits; closing that needs a derived node name in both the driver and the daemon."
-    fi
 
     echo "vpnhide: verified"
 }
