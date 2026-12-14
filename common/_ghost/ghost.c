@@ -172,6 +172,13 @@ static bool ghost_uid_hidden(u32 uid)
 	return ghost_uid_in_table(uid);
 }
 
+/* For a caller already known to be hidden. */
+bool ghost_uid_concealed_from(u32 uid, u32 caller)
+{
+	/* The caller's own app always owns a task, so concealing it is the tell. */
+	return ghost_uid_concealed(uid) && ghost_appid(uid) != ghost_appid(caller);
+}
+
 /* The task-visibility gate: true only when the caller is one we hide from and
  * @uid is one we conceal. getpriority()/ioprio_get() answer -ESRCH for it, the
  * same answer the kernel gives for a user that genuinely owns no task, so the
@@ -183,13 +190,9 @@ bool ghost_uid_task_hidden(u32 uid)
 
 	if (!READ_ONCE(ghost_ncuids))
 		return false;
-	if (!ghost_uid_concealed(uid))
-		return false;
 	caller = from_kuid(&init_user_ns, current_uid());
-	/* The caller's own app always owns a task, so concealing it is the tell. */
-	if (ghost_appid(uid) == ghost_appid(caller))
-		return false;
-	return ghost_uid_hidden(caller);
+	/* Caller first: a concealed target then costs what any other one does. */
+	return ghost_uid_hidden(caller) && ghost_uid_concealed_from(uid, caller);
 }
 
 /* TracerPid: a root tracer reads as none to a caller we hide from. Caller holds RCU. */
