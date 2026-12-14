@@ -1094,9 +1094,9 @@ verify_ghost() {
     # Both PRIO_USER arms or neither. The patch is one file, so grepping
     # kernel/sys.c for the helper passes with the setpriority half missing --
     # and setpriority alone is the writable direction of the same oracle.
-    infn "$d/kernel/sys.c" '^SYSCALL_DEFINE3\(setpriority' 'ghost_uid_task_hidden(from_kuid' \
+    infn "$d/kernel/sys.c" '^SYSCALL_DEFINE3\(setpriority' 'ghost_uid_lookup_as(__kuid_val(uid))' \
         "_ghost: the task-visibility guard is not inside setpriority() -- PRIO_USER still reports a concealed uid as owning tasks, which contradicts every /proc surface that says it owns none"
-    infn "$d/kernel/sys.c" '^SYSCALL_DEFINE2\(getpriority' 'ghost_uid_task_hidden(from_kuid' \
+    infn "$d/kernel/sys.c" '^SYSCALL_DEFINE2\(getpriority' 'ghost_uid_lookup_as(__kuid_val(uid))' \
         "_ghost: the task-visibility guard is not inside getpriority() -- this is the arm a detector actually reads, and it skipped silently on 5.10 and 5.15 for as long as it was applied with apply_optional"
     infn "$d/fs/proc/array.c" '^static inline void task_state' 'ghost_tracer_hidden(tracer)' \
         "_ghost: the TracerPid guard is not inside task_state() -- a hidden caller reads init's root tracer through crash_dump's /proc/<tid>/status parse"
