@@ -567,6 +567,14 @@ jobs:
           # chown is chmod's sibling in the same family; do_fchownat() is
           # byte-identical on all five, so it needs no variant table.
           patch -p1 -F0 --forward < "$P/_ghost/ghost_chown.patch"
+          # Pinned as apply_nomount_stack.sh pins it. Both files carry the same hunks,
+          # so both apply everywhere and ghost_first_of would refuse; the landing
+          # checks below are what prove where the swap went.
+          case "$KVER" in
+            5.10|5.15) GP=ghost_getpriority_5_10.patch ;;
+            *)         GP=ghost_getpriority.patch ;;
+          esac
+          patch -p1 -F0 --forward < "$P/_ghost/$GP"; echo "_ghost getpriority ($KVER): $GP"
           # sb_permission() short-circuits inode_permission() before
           # do_inode_permission() dispatches to the engine, so every MAY_WRITE
           # probe on a read-only ROM answers -EROFS on its own: access(W_OK) is
@@ -634,6 +642,18 @@ jobs:
           if awk '/^int do_renameat2/,/^}/' fs/namei.c | grep -q 'ghost_hidden_path'; then
             echo "::error::_ghost: the create guard landed in do_renameat2() instead of filename_create()"; exit 1
           fi
+          # The concealed-uid swap, in all four syscalls and ahead of find_user():
+          # behind it, a concealed uid that owns tasks pays a lookup an idle one skips.
+          for w in kernel/sys.c:setpriority kernel/sys.c:getpriority block/ioprio.c:ioprio_set block/ioprio.c:ioprio_get; do
+            f="${w%%:*}"; fn="${w#*:}"
+            seg="$(awk "/^SYSCALL_DEFINE[0-9]\($fn,/,/^}/" "$f" 2>/dev/null)" || true
+            case "$seg" in *'KUIDT_INIT(0x7ffffffe)'*) ;; *) echo "::error::_ghost: the concealed-uid swap is not inside $fn()"; exit 1 ;; esac
+            case "${seg%%"find_user("*}" in *'KUIDT_INIT(0x7ffffffe)'*) ;; *) echo "::error::_ghost: the concealed-uid swap in $fn() comes after find_user()"; exit 1 ;; esac
+          done
+          for f in kernel/sys.c block/ioprio.c; do
+            n=$(grep -c 'KUIDT_INIT(0x7ffffffe)' "$f")
+            [ "$n" -eq 2 ] || { echo "::error::_ghost: $f has $n concealed-uid swaps, expected 2"; exit 1; }
+          done
           # No "must NOT be in path_parentat" check: it needs a guard too, and
           # the infn assertion above requires one.
           echo "all patches applied, and every guard is in the function it names"
@@ -665,7 +685,8 @@ jobs:
           FAIL=0
           for o in fs/proc/pathhide.o fs/proc/fd.o fs/proc/task_mmu.o fs/proc/base.o \
                    fs/proc/ghost.o fs/namei.o fs/xattr.o fs/open.o fs/utimes.o \
-                   security/selinux/hooks.o security/selinux/selinuxfs.o security/selinux/avc.o kernel/audit.o; do
+                   security/selinux/hooks.o security/selinux/selinuxfs.o security/selinux/avc.o kernel/audit.o \
+                   kernel/sys.o block/ioprio.o; do
             if $M "$o" >/tmp/cc.log 2>&1; then echo "CC  $o : OK"; else echo "CC  $o : FAIL"; tail -20 /tmp/cc.log; FAIL=1; fi
           done
           # `make fs/proc/ghost.o` above proves ghost.c COMPILES and nothing

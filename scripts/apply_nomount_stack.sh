@@ -1705,18 +1705,17 @@ do_ghost() {
     # chown is chmod's sibling in the mnt_want_write-answers-first family, and
     # do_fchownat() is byte-identical on all five, so it needs no variant table.
     apply_or_die "$GH/ghost_chown.patch"
-    # The task-visibility guard. getpriority(PRIO_USER)/setpriority answer
-    # -ESRCH for a concealed uid, which is what the kernel already answers for
-    # a user that owns no task, so a concealed uid reads as idle rather than
-    # special. Inert until userspace pushes a `c` list through ghost_ctl().
+    # The task-visibility guard. get/setpriority(PRIO_USER) and ioprio_get/set
+    # (IOPRIO_WHO_USER) look a concealed uid up as one no task runs as, so it
+    # misses in find_user() the way an idle uid does: same -ESRCH, same cost.
+    # Inert until userspace pushes a `c` list through ghost_ctl().
     #
-    # Two variants, pinned by version. The guard goes in ahead of the PRIO_USER
-    # loop in both syscalls, and that loop is the hunks' trailing context: 6.1
-    # carries for_each_process_thread(), 5.10 and 5.15 still spell it
-    # do_each_thread(). This was apply_optional until 2026-11-18 and so skipped
-    # silently on those two -- 20 of the 84 a16 configs shipped with the guard
-    # absent, and this is a MEASURED oracle (DuckDetector reads it off a running
-    # app), not a reasoned one.
+    # Two files, pinned by version, that now carry the same hunks (the swap sits
+    # right after make_kuid(), above the loop whose spelling once split them).
+    # This was apply_optional until 2026-11-18 and so skipped silently on 5.10
+    # and 5.15 -- 20 of the 84 a16 configs shipped with the guard absent, and
+    # this is a MEASURED oracle (DuckDetector reads it off a running app), not a
+    # reasoned one.
     apply_first_of ghost-getpriority "$REQ_GETPRIO" \
         "$GH/ghost_getpriority.patch" "$GH/ghost_getpriority_5_10.patch"
     # TracerPid of a root-traced task reads 0 to a hidden caller (DD's crash_dump probe on init).
