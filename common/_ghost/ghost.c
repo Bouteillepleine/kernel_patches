@@ -128,6 +128,7 @@ bool ghost_uid_concealed(u32 uid)
 {
 	int i, n = smp_load_acquire(&ghost_ncuids);
 	u32 appid = ghost_appid(uid);
+	bool hit = false;
 
 	/* Same clamp as ghost_uid_in_table(). The count is only ever raised under
 	 * ghost_mutex behind a bound check, so this cannot fire -- it is here so
@@ -135,13 +136,13 @@ bool ghost_uid_concealed(u32 uid)
 	 */
 	if (n > GH_MAX_UIDS)
 		n = GH_MAX_UIDS;
+	/* No early return: a uid's slot in the table must not show in the time. */
 	for (i = 0; i < n; i++) {
 		u32 e = READ_ONCE(ghost_cuids[i]);
 
-		if (e == uid || e == appid)
-			return true;
+		hit |= (e == uid) | (e == appid);
 	}
-	return false;
+	return hit;
 }
 
 static bool ghost_uid_hidden(u32 uid)
@@ -176,7 +177,10 @@ static bool ghost_uid_hidden(u32 uid)
 bool ghost_uid_concealed_from(u32 uid, u32 caller)
 {
 	/* The caller's own app always owns a task, so concealing it is the tell. */
-	return ghost_uid_concealed(uid) && ghost_appid(uid) != ghost_appid(caller);
+	bool concealed = ghost_uid_concealed(uid);
+	bool other = ghost_appid(uid) != ghost_appid(caller);
+
+	return concealed & other;
 }
 
 /* The task-visibility gate: true only when the caller is one we hide from and
@@ -193,6 +197,20 @@ bool ghost_uid_task_hidden(u32 uid)
 	caller = from_kuid(&init_user_ns, current_uid());
 	/* Caller first: a concealed target then costs what any other one does. */
 	return ghost_uid_hidden(caller) && ghost_uid_concealed_from(uid, caller);
+}
+
+/* Above any Android uid, and clear of the low 14 bits that uidhash reads. */
+#define GH_ABSENT_UID_BITS	0x7f000000
+
+/* The uid a PRIO_USER/IOPRIO_WHO_USER call looks up. A concealed one becomes an
+ * absent uid in its own uidhash bucket, so the miss walks the chain an idle uid
+ * there would. No branch on the answer.
+ */
+u32 ghost_uid_lookup_as(u32 uid)
+{
+	u32 hide = ghost_uid_task_hidden(uid);
+
+	return uid | (-hide & GH_ABSENT_UID_BITS);
 }
 
 /* TracerPid: a root tracer reads as none to a caller we hide from. Caller holds RCU. */

@@ -24,6 +24,7 @@ bool ghost_abstract_hidden(const char *name, int len);
 bool ghost_uid_concealed(u32 uid);
 bool ghost_uid_concealed_from(u32 uid, u32 caller);
 bool ghost_uid_task_hidden(u32 uid);
+u32 ghost_uid_lookup_as(u32 uid);
 bool ghost_tracer_hidden(struct task_struct *tracer);
 
 int ghost_ctl(const char *buf, size_t count);

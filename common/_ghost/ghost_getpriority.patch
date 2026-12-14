@@ -5,10 +5,10 @@
  	case PRIO_USER:
  		uid = make_kuid(cred->user_ns, who);
 +		{
-+			extern bool ghost_uid_task_hidden(u32 guid);
++			extern u32 ghost_uid_lookup_as(u32 guid);
 +
-+			if (who && ghost_uid_task_hidden(from_kuid(&init_user_ns, uid)))
-+				uid = KUIDT_INIT(0x7ffffffe);	/* concealed: looked up like an idle uid */
++			if (who)	/* a concealed uid is looked up like an idle one */
++				uid = KUIDT_INIT(ghost_uid_lookup_as(__kuid_val(uid)));
 +		}
  		user = cred->user;
  		if (!who)
@@ -18,10 +18,10 @@
  	case PRIO_USER:
  		uid = make_kuid(cred->user_ns, who);
 +		{
-+			extern bool ghost_uid_task_hidden(u32 guid);
++			extern u32 ghost_uid_lookup_as(u32 guid);
 +
-+			if (who && ghost_uid_task_hidden(from_kuid(&init_user_ns, uid)))
-+				uid = KUIDT_INIT(0x7ffffffe);	/* concealed: looked up like an idle uid */
++			if (who)	/* a concealed uid is looked up like an idle one */
++				uid = KUIDT_INIT(ghost_uid_lookup_as(__kuid_val(uid)));
 +		}
  		user = cred->user;
  		if (!who)
@@ -33,10 +33,10 @@
  		case IOPRIO_WHO_USER:
  			uid = make_kuid(current_user_ns(), who);
 +			{
-+				extern bool ghost_uid_task_hidden(u32 guid);
++				extern u32 ghost_uid_lookup_as(u32 guid);
 +
-+				if (who && ghost_uid_task_hidden(from_kuid(&init_user_ns, uid)))
-+					uid = KUIDT_INIT(0x7ffffffe);	/* concealed: looked up like an idle uid */
++				if (who)	/* a concealed uid is looked up like an idle one */
++					uid = KUIDT_INIT(ghost_uid_lookup_as(__kuid_val(uid)));
 +			}
  			if (!uid_valid(uid))
  				break;
@@ -46,10 +46,10 @@
  		case IOPRIO_WHO_USER:
  			uid = make_kuid(current_user_ns(), who);
 +			{
-+				extern bool ghost_uid_task_hidden(u32 guid);
++				extern u32 ghost_uid_lookup_as(u32 guid);
 +
-+				if (who && ghost_uid_task_hidden(from_kuid(&init_user_ns, uid)))
-+					uid = KUIDT_INIT(0x7ffffffe);	/* concealed: looked up like an idle uid */
++				if (who)	/* a concealed uid is looked up like an idle one */
++					uid = KUIDT_INIT(ghost_uid_lookup_as(__kuid_val(uid)));
 +			}
  			if (!who)
  				user = current_user();

@@ -647,11 +647,11 @@ jobs:
           for w in kernel/sys.c:setpriority kernel/sys.c:getpriority block/ioprio.c:ioprio_set block/ioprio.c:ioprio_get; do
             f="${w%%:*}"; fn="${w#*:}"
             seg="$(awk "/^SYSCALL_DEFINE[0-9]\($fn,/,/^}/" "$f" 2>/dev/null)" || true
-            case "$seg" in *'KUIDT_INIT(0x7ffffffe)'*) ;; *) echo "::error::_ghost: the concealed-uid swap is not inside $fn()"; exit 1 ;; esac
-            case "${seg%%"find_user("*}" in *'KUIDT_INIT(0x7ffffffe)'*) ;; *) echo "::error::_ghost: the concealed-uid swap in $fn() comes after find_user()"; exit 1 ;; esac
+            case "$seg" in *'ghost_uid_lookup_as(__kuid_val(uid))'*) ;; *) echo "::error::_ghost: the concealed-uid swap is not inside $fn()"; exit 1 ;; esac
+            case "${seg%%"find_user("*}" in *'ghost_uid_lookup_as(__kuid_val(uid))'*) ;; *) echo "::error::_ghost: the concealed-uid swap in $fn() comes after find_user()"; exit 1 ;; esac
           done
           for f in kernel/sys.c block/ioprio.c; do
-            n=$(grep -c 'KUIDT_INIT(0x7ffffffe)' "$f")
+            n=$(grep -c 'ghost_uid_lookup_as(__kuid_val(uid))' "$f")
             [ "$n" -eq 2 ] || { echo "::error::_ghost: $f has $n concealed-uid swaps, expected 2"; exit 1; }
           done
           # No "must NOT be in path_parentat" check: it needs a guard too, and
