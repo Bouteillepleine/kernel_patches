@@ -5,7 +5,7 @@ usage: fix_ksu_app_profile_seccomp.py <ksu-dir>
 
 MUST RUN AFTER the SUSFS enable patch and its fix set. SUSFS rewrites both files
 this touches, so running before it makes app_profile.c reject against
-10_enable_susfs_for_ksu.patch, which has no fix_app_profile.c.patch by design.
+10_enable_susfs_for_ksu.patch and its fix_app_profile.c.patch.
 
 WHY THIS EXISTS. An app granted root ends up with
 

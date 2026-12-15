@@ -75,7 +75,6 @@ diff --git a/kernel/hook/setuid_hook.c b/kernel/hook/setuid_hook.c
 -    if (unlikely(is_uid_manager(new_uid))) {
 -        spin_lock_irq(&current->sighand->siglock);
 -        ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
--        ksu_set_task_tracepoint_flag(current);
 -        spin_unlock_irq(&current->sighand->siglock);
 +static int handle_zygote_next_setresuid(uid_t ruid) {
 +    // Check if spawned process is isolated service first, and force to do umount if so
@@ -86,6 +85,7 @@ diff --git a/kernel/hook/setuid_hook.c b/kernel/hook/setuid_hook.c
 +        goto do_susfs_work;
 +    }
  
+-        ksu_mark_task(current, true);
 +    // - Since ksu maanger app uid is excluded in allow_list_arr, so ksu_uid_should_umount(manager_uid)
 +    //   will always return true, that's why we need to explicitly check if new_uid belongs to
 +    //   ksu manager.
@@ -104,9 +104,9 @@ diff --git a/kernel/hook/setuid_hook.c b/kernel/hook/setuid_hook.c
 -            ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
 -            spin_unlock_irq(&current->sighand->siglock);
 -        }
--        ksu_set_task_tracepoint_flag(current);
+-        ksu_mark_task(current, true);
 -    } else {
--        ksu_clear_task_tracepoint_flag_if_needed(current);
+-        ksu_unmark_current();
 +    // - Check if spawned process is normal user app and needs to be umounted
 +    // - Now app_profile for webview_zygote is available in KernelSU manager
 +    if (likely(is_appuid(ruid) && ksu_uid_should_umount(ruid))) {
