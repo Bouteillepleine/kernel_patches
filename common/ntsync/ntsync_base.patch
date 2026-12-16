@@ -1244,7 +1244,7 @@ index 0000000..d95c737
 +};
 +
 +static struct miscdevice ntsync_misc = {
-+	.minor		= MISC_DYNAMIC_MINOR,
++	.minor		= 250,	/* a dynamic minor shifts every misc device registered after it */
 +	.name		= NTSYNC_NAME,
 +	.fops		= &ntsync_fops,
 +	.mode		= 0666,
