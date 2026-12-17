@@ -1357,24 +1357,7 @@ index 3e5e99432..e3650a47c 100644
  	if (dequeue_entities(rq, &p->se, flags) < 0)
  		return false;
  
-@@ -9130,6 +9257,16 @@ static void check_preempt_wakeup_fair(struct rq *rq, struct task_struct *p, int
- 	 */
- 	do_preempt_short = sched_feat(PREEMPT_SHORT) && (pse->slice < se->slice);
- 
-+#ifdef CONFIG_SCHED_BORE
-+	/*
-+	 * Likewise, if @p is heavier than current (under BORE: more
-+	 * interactive), per kernel.sched_burst_protect_slice_lv, override
-+	 * current's slice protection to allow preemption.
-+	 */
-+	if (!do_preempt_short && do_preempt_weight(cfs_rq, pse, se))
-+		do_preempt_short = true;
-+#endif /* CONFIG_SCHED_BORE */
-+
- 	/*
- 	 * If @p has become the most eligible task, force preemption.
- 	 */
-@@ -9315,16 +9452,25 @@ static void yield_task_fair(struct rq *rq)
+@@ -9315,16 +9442,25 @@ static void yield_task_fair(struct rq *rq)
  	/*
  	 * Are we the only task in the tree?
  	 */
@@ -1400,7 +1383,7 @@ index 3e5e99432..e3650a47c 100644
  	/*
  	 * Tell update_rq_clock() that we've just updated,
  	 * so we don't do microscopic update in schedule()
-@@ -13830,6 +13976,10 @@ static void switched_to_fair(struct rq *rq, struct task_struct *p)
+@@ -13830,6 +13966,10 @@ static void switched_to_fair(struct rq *rq, struct task_struct *p)
  	WARN_ON_ONCE(p->se.sched_delayed);
  
  	attach_task_cfs_rq(p);

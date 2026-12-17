@@ -87,6 +87,18 @@ else:
         problems.append("kernel/sched/fair.c: place_entity() order is not "
                         + " < ".join(seq) + f" (offsets {pos})")
 
+# ---- check_preempt_wakeup_fair(): the weight bypass sits right after PREEMPT_SHORT
+m = re.search(r"(?ms)^static void check_preempt_wakeup_fair\(.*?^\}", fair)
+if not m:
+    problems.append("kernel/sched/fair.c: check_preempt_wakeup_fair() not found")
+else:
+    body = m.group(0)
+    seq = ["sched_feat(PREEMPT_SHORT)", "do_preempt_weight(cfs_rq, pse, se)"]
+    pos = [body.find(s) for s in seq]
+    if -1 in pos or pos != sorted(pos) or body.count(seq[1]) != 1:
+        problems.append("kernel/sched/fair.c: check_preempt_wakeup_fair() order is not "
+                        + " < ".join(seq) + f" (offsets {pos})")
+
 # ---- dead-branch identifiers (CONFIG_SCHED_BORE taken as defined)
 FDECL = re.compile(r"^(?:static\s+|extern\s+)?(?:__read_mostly\s+)?(?:const\s+)?"
                    r"(?:unsigned\s+|signed\s+)?(?:u8|u16|u32|u64|int|uint|long|bool|void|char)"
