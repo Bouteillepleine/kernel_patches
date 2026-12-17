@@ -4,7 +4,7 @@
 The 6.18 patch carries every hook itself (one GKI tree, applies at -F0), so
 unlike 6.12 there is nothing to re-anchor. What is left:
 
-  - refuse the build unless task_struct KABI slot 8 is a plain reserve
+  - put p_bore() on the highest free task_struct KABI reserve, or refuse the build
   - --dormant   additionally ship BORE compiled-in but inactive
 
 Run from the kernel source root AFTER applying bore_6.18.patch. Idempotent.
@@ -14,28 +14,36 @@ import argparse, re, sys, pathlib
 BORE = pathlib.Path("kernel/sched/bore.c")
 SCHED_H = pathlib.Path("include/linux/sched.h")
 BORE_H = pathlib.Path("include/linux/sched/bore.h")
-SLOT = 8
+P_BORE = re.compile(r"__kabi_reserved(\d+)\)")
 
 def fail(msg):
     sys.stderr.write(f"bore-surgery: ERROR: {msg}\n"); sys.exit(1)
 
 def kabi_slot():
-    """p_bore() casts task_struct.__kabi_reserved8, which still compiles after ACK
-    puts a field there (6.12 lost slot 3 to user_dumpable that way). Require a
-    plain reserve, exactly once."""
-    if f"__kabi_reserved{SLOT})" not in BORE_H.read_text(encoding="utf-8"):
-        fail(f"{BORE_H}: p_bore() is not on slot {SLOT} - stale bore_6.18.patch")
+    """p_bore() casts a raw task_struct.__kabi_reserved<N>, which still compiles after
+    ACK puts a field there (6.12 lost slot 3 to user_dumpable that way). Point it at
+    the highest plain reserve; ACK backports take reserves from the low end."""
     m = re.search(r"^struct task_struct \{\n(.*?)^\};", SCHED_H.read_text(encoding="utf-8"), re.S | re.M)
     if not m:
         fail(f"struct task_struct not found in {SCHED_H}")
     body = m.group(1)
-    plain = re.findall(rf"^[ \t]*ANDROID_KABI_RESERVE\({SLOT}\);[ \t]*$", body, re.M)
-    used = re.findall(rf"ANDROID_KABI_(?:USE2?|REPLACE)\(\s*{SLOT}\s*,", body)
-    if len(plain) != 1 or used:
-        fail(f"task_struct slot {SLOT}: {len(plain)} plain reserve(s), {len(used)} use(s) - not free")
     if re.search(r"\bstruct bore_ctx\s+bore;", body):
         fail("task_struct embeds struct bore_ctx - upstream sched.h hunk leaked in, CRCs would churn")
-    return f"slot {SLOT} free"
+    plain = [int(n) for n in re.findall(r"^[ \t]*ANDROID_KABI_RESERVE\((\d+)\);[ \t]*$", body, re.M)]
+    used = {int(n) for n in re.findall(r"ANDROID_KABI_(?:USE2?|REPLACE)\(\s*(\d+)\s*,", body)}
+    free = sorted(n for n in set(plain) if plain.count(n) == 1 and n not in used)
+    if not free:
+        fail(f"task_struct: no free KABI reserve (plain {sorted(plain)}, used {sorted(used)})")
+    h = BORE_H.read_text(encoding="utf-8")
+    cur = P_BORE.findall(h)
+    if len(cur) != 1:
+        fail(f"{BORE_H}: expected one p_bore() __kabi_reserved cast, got {len(cur)} - stale bore_6.18.patch")
+    cur, slot = int(cur[0]), free[-1]
+    if cur in free:
+        slot = cur
+    else:
+        BORE_H.write_text(P_BORE.sub(f"__kabi_reserved{slot})", h), encoding="utf-8")
+    return f"slot {slot} free" + ("" if slot == cur else f" (p_bore moved from slot {cur})")
 
 def dormant(text):
     """sched_bore=0 alone is enough at boot (sched_bore_init() disables the key),
