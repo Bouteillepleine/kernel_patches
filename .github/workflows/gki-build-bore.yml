@@ -1,25 +1,103 @@
-name: 🧩 GKI build-verify BORE patch
+name: 🧩 GKI KMI-verify BORE patch
 
-# Applies experimental/bore_<K>.patch onto the *vanilla* Google GKI ACK source,
-# forces CONFIG_SCHED_BORE=y, and builds //common:kernel_aarch64 to prove the
-# KMI-safe BORE port compiles against stock GKI. <K> is the kernel version part
-# of android<A>-<K> (e.g. android16-6.12 -> 6.12).
+# Builds vanilla Google GKI ACK twice per KMI branch, once stock and once with the
+# experimental/bore_<K>.patch the OnePlus builders pick for that kernel, applied
+# the way their BORE step applies it (patch -F3, set_protect_slice sed, anchored
+# inserts, surgery + verify scripts from this ref). Fails unless vmlinux.symvers
+# and Module.symvers come out byte-identical and BORE is linked in. CRCs are
+# derived from types (genksyms up to 6.6, gendwarfksyms on 6.12 and 6.18), so the
+# lto=none the runner needs does not move them.
+#
+# Pushes run only the KMIs whose BORE patch or scripts changed against main
+# (against the previous tip on main itself); a change to this file runs all.
 
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: 'android<A>-<K> (e.g. android16-6.12)'
+      versions:
+        description: 'comma-separated android<A>-<K> KMI branches'
         required: true
-        default: 'android16-6.12'
+        default: 'android12-5.10,android13-5.15,android14-5.15,android14-6.1,android15-6.6,android16-6.12,android17-6.18'
+  push:
+    paths:
+      - 'experimental/bore_*.patch'
+      - 'scripts/bore_6*_surgery.py'
+      - 'scripts/verify_bore_6*.py'
+      - '.github/workflows/gki-build-bore.yml'
 
 permissions:
   contents: read
 
+concurrency:
+  group: gki-bore-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ALL_KMI: 'android12-5.10,android13-5.15,android14-5.15,android14-6.1,android15-6.6,android16-6.12,android17-6.18'
+
 jobs:
-  build:
+  matrix:
     runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.m.outputs.versions }}
     steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - id: m
+        env:
+          IN: ${{ github.event.inputs.versions }}
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = workflow_dispatch ]; then
+            V="${IN:-$ALL_KMI}"
+          else
+            if [ "$GITHUB_REF_NAME" = main ] && [[ ! "$BEFORE" =~ ^0*$ ]] \
+               && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              BASE="$BEFORE"
+            else
+              BASE=$(git merge-base origin/main HEAD)
+            fi
+            echo "changes since ${BASE:0:12}:"
+            git diff --name-only "$BASE" HEAD | sed 's/^/  /'
+            V=""
+            add() { case ",$V," in *",$1,"*) ;; *) V="${V:+$V,}$1" ;; esac; }
+            while IFS= read -r f; do
+              case "$f" in
+                .github/workflows/gki-build-bore.yml) V="$ALL_KMI"; break ;;
+                experimental/bore_5.10.patch) add android12-5.10 ;;
+                experimental/bore_5.15.patch) add android13-5.15; add android14-5.15 ;;
+                experimental/bore_6.1.patch) add android14-6.1 ;;
+                experimental/bore_6.6.patch) add android15-6.6 ;;
+                experimental/bore_6.12.patch|scripts/bore_612_surgery.py|scripts/verify_bore_612.py) add android16-6.12 ;;
+                experimental/bore_6.18.patch|scripts/bore_618_surgery.py|scripts/verify_bore_618.py) add android17-6.18 ;;
+              esac
+            done < <(git diff --name-only "$BASE" HEAD)
+          fi
+          J=$(printf '%s' "$V" | jq -Rc 'split(",") | map(gsub("\\s"; "")) | map(select(length > 0))')
+          echo "versions=$J" >> "$GITHUB_OUTPUT"
+          echo "KMI branches: $J"
+
+  build:
+    needs: matrix
+    if: needs.matrix.outputs.versions != '[]'
+    name: ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.matrix.outputs.versions) }}
+    env:
+      V: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: kp
+
       - name: Free disk space
         run: |
           sudo rm -rf /opt/hostedtoolcache /usr/local/lib/android /usr/share/dotnet \
@@ -33,7 +111,7 @@ jobs:
           sudo apt-get -qq update
           sudo DEBIAN_FRONTEND=noninteractive apt-get -qq install -y \
             build-essential git curl python3 python3-pip flex bison libssl-dev \
-            libelf-dev bc rsync unzip zip ccache lld
+            libelf-dev bc rsync unzip zip lld
           mkdir -p ~/bin
           curl -s https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
           chmod a+x ~/bin/repo
@@ -41,56 +119,154 @@ jobs:
           git config --global user.email ci@ci; git config --global user.name ci
           git config --global color.ui false
 
-      - name: Sync GKI source (${{ inputs.version }})
+      - name: Pick the BORE patch the builders use
         run: |
-          V="${{ inputs.version }}"
+          set -euo pipefail
+          K="${V#*-}"
+          case "$K" in
+            6.18|6.12|6.6|6.1|5.15|5.10) P="kp/experimental/bore_${K}.patch" ;;
+            *) echo "::error::no BORE patch routed for $K"; exit 1 ;;
+          esac
+          test -f "$P" || { echo "::error::$P missing"; exit 1; }
+          BV=$(grep -m1 -oE 'SCHED_BORE_VERSION +"[^"]+"' "$P" | cut -d'"' -f2 || true)
+          [ -n "$BV" ] || BV=$(grep -m1 -oE 'BORE [0-9]+\.[0-9]+\.[0-9]+' "$P" | cut -d' ' -f2 || true)
+          echo "K=$K" >> "$GITHUB_ENV"
+          echo "BORE_PATCH=$GITHUB_WORKSPACE/$P" >> "$GITHUB_ENV"
+          echo "BORE_VER=${BV:-unknown}" >> "$GITHUB_ENV"
+          echo "$V -> $P (BORE ${BV:-unknown})"
+
+      - name: Sync GKI source
+        run: |
+          set -euo pipefail
           mkdir gki && cd gki
           repo init --depth=1 -u https://android.googlesource.com/kernel/manifest \
             -b "common-$V" < /dev/null
           repo sync -c -j"$(nproc)" --no-tags --optimized-fetch --prune --force-sync
           test -d common || { echo "::error::common/ missing after sync"; exit 1; }
+          SL=$(sed -n 's/^SUBLEVEL = //p' common/Makefile)
+          PL=$(sed -n 's/^PATCHLEVEL = //p' common/Makefile)
+          VV=$(sed -n 's/^VERSION = //p' common/Makefile)
+          echo "GKI_KVER=$VV.$PL.$SL" >> "$GITHUB_ENV"
+          echo "common @ $(git -C common rev-parse --short HEAD), $VV.$PL.$SL"
 
-      - name: Apply BORE patch + enable CONFIG_SCHED_BORE
+      - name: Relax checks that lto=none trips (both builds)
         run: |
-          V="${{ inputs.version }}"
-          K="${V#*-}"                       # android16-6.12 -> 6.12
+          set -euo pipefail
           cd gki
-          RAW="https://raw.githubusercontent.com/Bouteillepleine/kernel_patches/main/experimental"
-          curl -fsSL "$RAW/bore_${K}.patch" -o /tmp/bore.patch
-          # fuzz-tolerant apply (synced GKI may be a newer sublevel than the patch
-          # was generated against); matches the OnePlus builder's apply method.
-          # -F3: -F0 rejects legitimate context drift once other patches land first.
-          ( cd common && patch -p1 --ignore-whitespace -F3 < /tmp/bore.patch )
-          # set_protect_slice(): moved out of the patch to a sed because OnePlus
-          # vendor trees perturb its surrounding context per-SoC (sm8850/canoe
-          # rejected the hunk). Apply the same transform here so the pristine-GKI
-          # check matches shipped behaviour. The target line is unique. 6.12 only.
-          if [ "$K" = "6.12" ]; then
-            sed -i -E 's/^([[:space:]]*)u64 slice = normalized_sysctl_sched_base_slice;/\1u64 slice = sysctl_sched_base_slice;/' common/kernel/sched/fair.c || true
+          # SCHED_BORE is `default y`, so savedefconfig drops the explicit line and
+          # GKI's defconfig check would call it a mismatch.
+          for u in $(grep -rlIE 'check_defconfig\(\)|kleaf_internal_check_defconfig_minimized' . 2>/dev/null); do
+            perl -0777 -pi -e 's/(\bcheck_defconfig\s*\(\)\s*\{)/$1\n  return 0;/g;
+                                s/(\bfunction\s+check_defconfig\s*\{)/$1\n  return 0;/g;
+                                s/(\bkleaf_internal_check_defconfig_minimized\s*\(\)\s*\{)/$1\n  return 0;/g;
+                                s/(\bfunction\s+kleaf_internal_check_defconfig_minimized\s*\{)/$1\n  return 0;/g' "$u"
+          done
+          # lto=none drops the CFI exports from ksymtab, which trips kleaf's strict
+          # symbol-list check on the stock tree too. The symvers gate below is the
+          # KMI check here. Dict form (define_common_kernels, up to 6.6) quotes the
+          # key, kwarg form (kernel_build, 6.12+) does not.
+          for bz in $(grep -rlIE '"?kmi_symbol_list"?[[:space:]]*[=:]' --include='BUILD.bazel' . 2>/dev/null | grep -vE '/build/kernel/'); do
+            echo "  relaxing KMI strict mode in $bz"
+            sed -i -E 's/("?kmi_symbol_list_strict_mode"?[[:space:]]*[=:][[:space:]]*)True/\1False/g' "$bz"
+            sed -i -E 's/("kmi_symbol_list_add_only"[[:space:]]*:[[:space:]]*)True/\1False/g' "$bz"
+            if grep -qE '"kmi_symbol_list"[[:space:]]*:' "$bz" && ! grep -qE 'kmi_symbol_list_strict_mode' "$bz"; then
+              sed -i -E '/^[[:space:]]*"kmi_symbol_list"[[:space:]]*:/a\        "kmi_symbol_list_strict_mode": False,' "$bz"
+            fi
+            left=$(grep -cE 'kmi_symbol_list_strict_mode"?[[:space:]]*[=:][[:space:]]*True' "$bz" || true)
+            [ "$left" = 0 ] || { echo "::error::$left strict_mode=True left in $bz"; exit 1; }
+          done
+          # Legacy build.sh (android12-5.10) runs compare_to_symbol_list itself and
+          # tests -n, so the assignment has to be emptied in the config file.
+          for bc in $(grep -rlI 'KMI_SYMBOL_LIST_STRICT_MODE' --include='build.config*' . 2>/dev/null); do
+            sed -i -E 's/^[[:space:]]*KMI_SYMBOL_LIST_STRICT_MODE=.*/KMI_SYMBOL_LIST_STRICT_MODE=/' "$bc"
+            echo "  disabled KMI strict mode in $bc"
+          done
+
+      - name: Write build and collect helpers
+        run: |
+          cat > "$RUNNER_TEMP/build.sh" <<'EOF'
+          #!/bin/bash
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/gki"
+          if [ -x tools/bazel ]; then
+            echo "== kleaf build (lto=none to fit runner memory) =="
+            tools/bazel build //common:kernel_aarch64 --lto=none --jobs=3 2>&1 | tail -300
+          else
+            echo "== legacy build.sh (LTO=none to fit runner memory) =="
+            rm -rf out
+            LTO=none BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh 2>&1 | tail -300
           fi
-          # BORE 7.0.x additionally ships the pick-eevdf guard outside the patch,
-          # because 6 of the 11 OnePlus 6.12 trees carry GKI's run-to-parity rework
-          # and 5 do not, so one hunk cannot match both. Run the same script here so
-          # the pristine-GKI check matches shipped behaviour. Gated on a 7.0.x-only
-          # symbol, so it is a no-op while main still carries BORE 5.9.6.
-          if [ "$K" = "6.12" ] && grep -q 'sched_burst_protect_slice_cond_key' common/kernel/sched/bore.c 2>/dev/null; then
-            SRAW="https://raw.githubusercontent.com/Bouteillepleine/kernel_patches/main/scripts"
-            curl -fsSL "$SRAW/bore_612_surgery.py" -o /tmp/bore_surgery.py
-            curl -fsSL "$SRAW/verify_bore_612.py"  -o /tmp/bore_verify.py
-            ( cd common && python3 -I /tmp/bore_surgery.py ) \
-              || { echo "::error::BORE 6.12 surgery failed"; exit 1; }
-            python3 -I /tmp/bore_verify.py common \
-              || { echo "::error::BORE hook placement verification failed"; exit 1; }
+          EOF
+          cat > "$RUNNER_TEMP/collect.sh" <<'EOF'
+          #!/bin/bash
+          set -euo pipefail
+          dest="$1"; mkdir -p "$dest"
+          cd "$GITHUB_WORKSPACE/gki"
+          if [ -x tools/bazel ]; then root=bazel-bin/common; else root=out; fi
+          n=0
+          while IFS= read -r -d '' f; do
+            mkdir -p "$dest/$(dirname "$f")"
+            cp -L "$f" "$dest/$f"
+            n=$((n + 1))
+          done < <(find -L "$root" -type f \( -name vmlinux.symvers -o -name Module.symvers \
+                     -o -name System.map -o -name .config \) -print0 2>/dev/null)
+          echo "collected $n files into $dest:"
+          (cd "$dest" && find . -type f | sort)
+          EOF
+          chmod +x "$RUNNER_TEMP/build.sh" "$RUNNER_TEMP/collect.sh"
+
+      - name: Build stock GKI
+        run: |
+          "$RUNNER_TEMP/build.sh"
+          "$RUNNER_TEMP/collect.sh" "$RUNNER_TEMP/base"
+
+      - name: Clean between builds
+        run: |
+          cd gki
+          if [ -x tools/bazel ]; then tools/bazel clean; else rm -rf out; fi
+          df -h /
+
+      - name: Apply BORE the way the builders do
+        run: |
+          set -euo pipefail
+          echo "BORE $BORE_VER onto $V ($GKI_KVER)"
+          SCRIPTS="$GITHUB_WORKSPACE/kp/scripts"
+          cd gki/common
+          ! grep -q CONFIG_SCHED_BORE kernel/sched/sched.h || { echo "::error::stock tree already has BORE"; exit 1; }
+          # Builders normalise OnePlus's 750000ULL base slice to GKI canon first.
+          sed -i 's/750000ULL/700000ULL/g; s/0\.75 msec/0.70 msec/g' kernel/sched/fair.c
+          if patch -p1 --ignore-whitespace -F3 < "$BORE_PATCH" > "$RUNNER_TEMP/bore_patch.log" 2>&1; then rc=0; else rc=$?; fi
+          cat "$RUNNER_TEMP/bore_patch.log"
+          if find . -name '*.rej' -print -quit | grep -q .; then
+            echo "::error::BORE patch rejected hunks on $V"
+            find . -name '*.rej' -exec echo "=== {} ===" \; -exec cat {} \;
+            exit 1
           fi
-          # 5.10: the dequeue_task_fair BORE block was removed from bore_5.10.patch.
-          # OnePlus 5.10 trees put an OPLUS_SCHED_TUNE block where the patch expects a
-          # blank line, so patch -F3 applied the hunk with fuzz 3 into the function
-          # declarator (0 rejects, silent). Re-insert on a unique anchor instead, here
-          # too so the pristine-GKI check matches shipped behaviour.
+          [ "$rc" = 0 ] || { echo "::error::patch exited $rc on $V"; exit 1; }
+          find . -name '*.orig' -delete
+          DRIFT=$(grep -cE 'with fuzz' "$RUNNER_TEMP/bore_patch.log" || true)
+          [ "$DRIFT" = 0 ] || echo "::notice::BORE applied with fuzz on $DRIFT hunks on $V"
+          echo "BORE_FUZZ=$DRIFT" >> "$GITHUB_ENV"
+
+          if [ "$K" != 6.18 ] && grep -q 'u64 slice = normalized_sysctl_sched_base_slice;' kernel/sched/fair.c; then
+            sed -i -E 's/^([[:space:]]*)u64 slice = normalized_sysctl_sched_base_slice;/\1u64 slice = sysctl_sched_base_slice;/' kernel/sched/fair.c
+            echo "  set_protect_slice() now tracks sysctl_sched_base_slice"
+          fi
+
+          depth_check() {  # <file> <pattern> <what>
+            awk -v pat="$2" -v what="$3" '
+              { line=$0; sub(/\/\/.*/,"",line)
+                if (!f && index($0,pat)>0 && $0 !~ /^[[:space:]]*(extern|void)/) { f=1
+                  if (d<=0) { printf("::error::%s at file scope, line %d\n",what,NR); bad=1 }
+                  else printf("  %s inside a function, line %d (depth %d)\n",what,NR,d) }
+                o=gsub(/\{/,"{",line); c=gsub(/\}/,"}",line); d+=o-c }
+              END{ if(!f){printf("::error::%s not found\n",what); exit 1} exit bad?1:0 }' "$1"
+          }
+
           case "$K" in 6.6|6.1|5.15|5.10)
-            FAIRC=common/kernel/sched/fair.c
+            FAIRC=kernel/sched/fair.c
             n=$(grep -c 'util_est_dequeue(&rq->cfs, p);' "$FAIRC")
-            [ "$n" = "1" ] || { echo "::error::dequeue anchor not unique ($n)"; exit 1; }
+            [ "$n" = 1 ] || { echo "::error::dequeue anchor not unique ($n)"; exit 1; }
             if ! awk '/util_est_dequeue\(&rq->cfs, p\);/{getline; if ($0 ~ /^#ifdef CONFIG_SCHED_BORE/) f=1} END{exit !f}' "$FAIRC"; then
               awk '
               /util_est_dequeue\(&rq->cfs, p\);/ && !ins {
@@ -106,17 +282,16 @@ jobs:
                 ins=1; next
               }
               {print}' "$FAIRC" > "$FAIRC.new" && mv "$FAIRC.new" "$FAIRC"
-              awk '/util_est_dequeue\(&rq->cfs, p\);/{getline; if ($0 ~ /^#ifdef CONFIG_SCHED_BORE/) f=1} END{exit !f}' "$FAIRC" \
-                || { echo "::error::dequeue_task_fair BORE block did not land"; exit 1; }
               echo "  dequeue_task_fair BORE block inserted"
             fi
+            depth_check "$FAIRC" 'restart_burst(se);' 'dequeue BORE block'
             ;;
           esac
-          # 6.12/6.6: sched_bore_init() also pulled out of the patch.
+
           case "$K" in 6.12|6.6)
-            COREC=common/kernel/sched/core.c
+            COREC=kernel/sched/core.c
             n=$(grep -c '^[[:space:]]*wait_bit_init();' "$COREC")
-            [ "$n" = "1" ] || { echo "::error::wait_bit_init() anchor not unique ($n)"; exit 1; }
+            [ "$n" = 1 ] || { echo "::error::wait_bit_init() anchor not unique ($n)"; exit 1; }
             if ! grep -q 'sched_bore_init();' "$COREC"; then
               awk '
                 /^[[:space:]]*wait_bit_init\(\);/ && !ins {
@@ -125,74 +300,75 @@ jobs:
                 {print}' "$COREC" > "$COREC.new" && mv "$COREC.new" "$COREC"
               echo "  sched_bore_init() inserted"
             fi
+            depth_check "$COREC" 'sched_bore_init();' 'sched_bore_init()'
             ;;
           esac
-          DEF=common/arch/arm64/configs/gki_defconfig
-          echo 'CONFIG_SCHED_BORE=y' >> "$DEF"
-          # SCHED_BORE is `default y`, so savedefconfig canonicalization drops it and
-          # GKI's defconfig check would flag the explicit line as a mismatch. Neuter
-          # the check (both shell-fn variants: build.sh/old kleaf + newer kleaf).
-          for u in $(grep -rlIE 'check_defconfig\(\)|kleaf_internal_check_defconfig_minimized' . 2>/dev/null); do
-            perl -0777 -pi -e 's/(\bcheck_defconfig\s*\(\)\s*\{)/$1\n  return 0;/g;
-                                s/(\bfunction\s+check_defconfig\s*\{)/$1\n  return 0;/g;
-                                s/(\bkleaf_internal_check_defconfig_minimized\s*\(\)\s*\{)/$1\n  return 0;/g;
-                                s/(\bfunction\s+kleaf_internal_check_defconfig_minimized\s*\{)/$1\n  return 0;/g' "$u"
-          done
-          echo "CONFIG_SCHED_BORE lines in gki_defconfig: $(grep -c 'CONFIG_SCHED_BORE=y' "$DEF")"
-          # lto=none drops the CFI exports (__cfi_slowpath_diag etc.) from ksymtab,
-          # which trips kleaf's strict symbol-list check on the stock tree. BORE adds
-          # no exports and this job only proves it compiles, so turn strict mode off.
-          # Keep the symbol list itself (removing it breaks raw_kmi_symbol_list).
-          # Dict form (define_common_kernels, up to 6.6) quotes the key,
-          # kwarg form (kernel_build, 6.12) does not.
-          for bz in $(grep -rlIE '"?kmi_symbol_list"?[[:space:]]*[=:]' --include='BUILD.bazel' . 2>/dev/null | grep -vE '/build/kernel/'); do
-            echo "  relaxing KMI strict mode in $bz"
-            sed -i -E 's/("?kmi_symbol_list_strict_mode"?[[:space:]]*[=:][[:space:]]*)True/\1False/g' "$bz"
-            sed -i -E 's/("kmi_symbol_list_add_only"[[:space:]]*:[[:space:]]*)True/\1False/g' "$bz"
-            if grep -qE '"kmi_symbol_list"[[:space:]]*:' "$bz" && ! grep -qE 'kmi_symbol_list_strict_mode' "$bz"; then
-              sed -i -E '/^[[:space:]]*"kmi_symbol_list"[[:space:]]*:/a\        "kmi_symbol_list_strict_mode": False,' "$bz"
-            fi
-            left=$(grep -cE 'kmi_symbol_list_strict_mode"?[[:space:]]*[=:][[:space:]]*True' "$bz" || true)
-            [ "$left" = 0 ] || { echo "::error::$left strict_mode=True left in $bz"; exit 1; }
-          done
 
-          # The legacy build.sh path (android12-5.10) has no BUILD.bazel, so the
-          # surgery above never reaches it and build.sh runs
-          # build/abi/compare_to_symbol_list itself. Same lto=none artifact: the
-          # CFI exports (__cfi_slowpath) drop out of ksymtab while staying in the
-          # symbol list, and the comparison fails on a difference BORE did not
-          # cause (vmlinux/Image link fine first). build.sh tests -n, so 0 would
-          # still run it and the config's :-1 default defeats an env override --
-          # the assignment has to be emptied in the config file itself.
-          for bc in $(grep -rlI 'KMI_SYMBOL_LIST_STRICT_MODE' --include='build.config*' . 2>/dev/null); do
-            sed -i -E 's/^[[:space:]]*KMI_SYMBOL_LIST_STRICT_MODE=.*/KMI_SYMBOL_LIST_STRICT_MODE=/' "$bc"
-            echo "  disabled KMI strict mode in $bc"
-          done
-
-      - name: Build //common:kernel_aarch64 (or build.sh)
-        run: |
-          set -o pipefail
-          cd gki
-          export CCACHE_DIR="$PWD/.ccache"; mkdir -p "$CCACHE_DIR"
-          if [ -x tools/bazel ]; then
-            echo "== kleaf build (lto=none to fit runner memory) =="
-            tools/bazel build //common:kernel_aarch64 --lto=none --jobs=3 2>&1 | tail -500
-          else
-            echo "== legacy build.sh (LTO=none to fit runner memory) =="
-            LTO=none BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh 2>&1 | tail -400
+          if [ "$K" = 6.12 ] && grep -q 'sched_burst_protect_slice_cond_key' kernel/sched/bore.c 2>/dev/null; then
+            python3 -I "$SCRIPTS/bore_612_surgery.py" || { echo "::error::BORE 6.12 surgery failed"; exit 1; }
+            python3 -I "$SCRIPTS/verify_bore_612.py" . || { echo "::error::BORE 6.12 hook verify failed"; exit 1; }
+          fi
+          if [ "$K" = 6.18 ]; then
+            python3 -I "$SCRIPTS/bore_618_surgery.py" || { echo "::error::BORE 6.18 surgery failed"; exit 1; }
+            python3 -I "$SCRIPTS/verify_bore_618.py" . || { echo "::error::BORE 6.18 hook verify failed"; exit 1; }
           fi
 
-      - name: Locate built Image + confirm BORE compiled in
+          DEF=arch/arm64/configs/gki_defconfig
+          grep -q '^CONFIG_SCHED_BORE=' "$DEF" || echo 'CONFIG_SCHED_BORE=y' >> "$DEF"
+          grep -n 'SCHED_BORE' "$DEF"
+
+      - name: Build GKI with BORE
         run: |
-          cd gki
-          IMG=$(find -L . -name Image -type f 2>/dev/null | head -1)
-          # effective .config with BORE on = proof the patch applied AND compiled in
-          BORECFG=$(find -L . -name '.config' 2>/dev/null | xargs grep -l 'CONFIG_SCHED_BORE=y' 2>/dev/null | head -1)
-          # EEVDF ports (6.6/6.12) build kernel/sched/bore.c as a separate TU
-          BOREOBJ=$(find -L . \( -name 'bore.o' -o -name '.bore.o.cmd' \) -path '*sched*' 2>/dev/null | head -1)
-          echo "Image:            ${IMG:-<none>}  size: $([ -n "$IMG" ] && stat -c%s "$IMG" || echo 0)"
-          echo "SCHED_BORE=y in:  ${BORECFG:-<none>}"
-          echo "bore.o compiled:  ${BOREOBJ:-<none> (CFS ports inline BORE in fair.o)}"
-          [ -n "$IMG" ] || { echo "::error::no Image built"; exit 1; }
-          [ -n "$BORECFG" ] || { echo "::error::CONFIG_SCHED_BORE=y not found in any built .config"; exit 1; }
-          echo "✅ GKI build SUCCEEDED with KMI-safe BORE compiled in for ${{ inputs.version }}"
+          "$RUNNER_TEMP/build.sh"
+          "$RUNNER_TEMP/collect.sh" "$RUNNER_TEMP/patched"
+
+      - name: KMI gate, symvers byte-identical and BORE linked in
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/base"; P="$RUNNER_TEMP/patched"
+          fail=0
+          mapfile -t SV < <(cd "$B" && find . -type f \( -name vmlinux.symvers -o -name Module.symvers \) | sort)
+          [ "${#SV[@]}" -gt 0 ] || { echo "::error::stock build produced no symvers"; exit 1; }
+          printf '%s\n' "${SV[@]}" | grep -q 'vmlinux.symvers$' \
+            || { echo "::error::no vmlinux.symvers in the stock build"; exit 1; }
+          nsym=0
+          for f in "${SV[@]}"; do
+            if [ ! -f "$P/$f" ]; then echo "::error::$f missing from the BORE build"; fail=1; continue; fi
+            nb=$(wc -l < "$B/$f")
+            case "$f" in *vmlinux.symvers) nsym=$nb ;; esac
+            if cmp -s "$B/$f" "$P/$f"; then
+              echo "IDENTICAL  $f  ($nb lines, sha256 $(sha256sum < "$B/$f" | cut -c1-16))"
+            else
+              echo "::error::$f differs ($nb -> $(wc -l < "$P/$f") lines)"
+              diff <(sort "$B/$f") <(sort "$P/$f") | head -80 || true
+              fail=1
+            fi
+          done
+          while IFS= read -r f; do
+            [ -f "$B/$f" ] || { echo "::error::$f only in the BORE build"; fail=1; }
+          done < <(cd "$P" && find . -type f \( -name vmlinux.symvers -o -name Module.symvers \) | sort)
+
+          SMB=$(find "$B" -name System.map | head -1)
+          SMP=$(find "$P" -name System.map | head -1)
+          [ -n "$SMB" ] && [ -n "$SMP" ] || { echo "::error::System.map missing"; exit 1; }
+          s0=$(grep -c ' sched_bore' "$SMB" || true)
+          s1=$(grep -c ' sched_bore' "$SMP" || true)
+          echo "sched_bore* symbols in System.map: stock=$s0 bore=$s1"
+          [ "$s0" = 0 ] || { echo "::error::stock build already has BORE"; fail=1; }
+          [ "$s1" -gt 0 ] || { echo "::error::BORE not linked into vmlinux"; fail=1; }
+          mapfile -t CF < <(find "$P" -name .config)
+          if [ "${#CF[@]}" -eq 0 ]; then
+            echo "::warning::no .config among the build outputs, config not checked"
+          elif grep -qx 'CONFIG_SCHED_BORE=y' "${CF[@]}"; then
+            echo "CONFIG_SCHED_BORE=y in the built .config"
+          else
+            echo "::error::CONFIG_SCHED_BORE not set in the built .config"; fail=1
+          fi
+
+          [ "$fail" = 0 ] && R='✅ identical' || R='❌ FAIL'
+          {
+            echo "| KMI | kernel | BORE | symvers | exports | sched_bore* syms | fuzz hunks |"
+            echo "|---|---|---|---|---|---|---|"
+            echo "| $V | $GKI_KVER | $BORE_VER | $R | $nsym | $s1 | ${BORE_FUZZ:-0} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$fail"
