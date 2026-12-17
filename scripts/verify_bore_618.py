@@ -28,7 +28,7 @@ SITES = [
     ("kernel/sched/core.c",      "sched_bore_init();",                       ["sched_init"]),
     ("kernel/sched/core.c",      "int prio = effective_prio_bore(p);",       ["set_load_weight"]),
     ("kernel/sched/fair.c",      "update_curr_bore(task_of(curr), delta_exec)", ["update_curr"]),
-    ("kernel/sched/fair.c",      "bore_futex_waiting(task_of(curr))",        ["__pick_eevdf"]),
+    ("kernel/sched/fair.c",      "bore_futex_waiting(task_of(curr))",        ["__pick_eevdf", "pick_eevdf"]),
     ("kernel/sched/fair.c",      "bore_futex_waiting(task_of(se))",          ["place_entity"]),
     ("kernel/sched/fair.c",      "bore_credit_ns(task_of(se))",              ["place_entity"]),
     ("kernel/sched/fair.c",      "u64 slice = sysctl_sched_base_slice;",     ["set_protect_slice"]),
