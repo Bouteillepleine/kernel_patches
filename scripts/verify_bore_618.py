@@ -28,7 +28,7 @@ SITES = [
     ("kernel/sched/core.c",      "sched_bore_init();",                       ["sched_init"]),
     ("kernel/sched/core.c",      "int prio = effective_prio_bore(p);",       ["set_load_weight"]),
     ("kernel/sched/fair.c",      "update_curr_bore(task_of(curr), delta_exec)", ["update_curr"]),
-    ("kernel/sched/fair.c",      "bore_futex_waiting(task_of(curr))",        ["__pick_eevdf"]),
+    ("kernel/sched/fair.c",      "bore_futex_waiting(task_of(curr))",        ["__pick_eevdf", "pick_eevdf"]),
     ("kernel/sched/fair.c",      "bore_futex_waiting(task_of(se))",          ["place_entity"]),
     ("kernel/sched/fair.c",      "bore_credit_ns(task_of(se))",              ["place_entity"]),
     ("kernel/sched/fair.c",      "u64 slice = sysctl_sched_base_slice;",     ["set_protect_slice"]),
@@ -85,6 +85,18 @@ else:
     pos = [body.find(s) for s in seq]
     if -1 in pos or pos != sorted(pos):
         problems.append("kernel/sched/fair.c: place_entity() order is not "
+                        + " < ".join(seq) + f" (offsets {pos})")
+
+# ---- check_preempt_wakeup_fair(): the weight bypass sits right after PREEMPT_SHORT
+m = re.search(r"(?ms)^static void check_preempt_wakeup_fair\(.*?^\}", fair)
+if not m:
+    problems.append("kernel/sched/fair.c: check_preempt_wakeup_fair() not found")
+else:
+    body = m.group(0)
+    seq = ["sched_feat(PREEMPT_SHORT)", "do_preempt_weight(cfs_rq, pse, se)"]
+    pos = [body.find(s) for s in seq]
+    if -1 in pos or pos != sorted(pos) or body.count(seq[1]) != 1:
+        problems.append("kernel/sched/fair.c: check_preempt_wakeup_fair() order is not "
                         + " < ".join(seq) + f" (offsets {pos})")
 
 # ---- dead-branch identifiers (CONFIG_SCHED_BORE taken as defined)
