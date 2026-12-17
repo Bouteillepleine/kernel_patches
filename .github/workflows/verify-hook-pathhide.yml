@@ -326,7 +326,7 @@ jobs:
           ccache --version | head -1
       - name: Restore ccache
         if: steps.gate.outputs.run == 'yes'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: /home/runner/.ccache
           # run_id in the key means every run writes a fresh entry (cache entries
@@ -736,7 +736,7 @@ jobs:
         # Otherwise a broken tree keeps paying full price on every retry, which is
         # exactly when the cache is worth most.
         if: always() && steps.gate.outputs.run == 'yes'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: /home/runner/.ccache
           key: ccache-verify-${{ matrix.version }}-${{ steps.src.outputs.revkey }}-${{ github.run_id }}
@@ -806,7 +806,7 @@ jobs:
           ccache --version | head -1
       - name: Restore ccache
         if: steps.gate.outputs.run == 'yes'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: /home/runner/.ccache
           # Separate namespace from `verify`: this job compiles a different object
@@ -1040,7 +1040,7 @@ jobs:
 
       - name: Save ccache
         if: always() && steps.gate.outputs.run == 'yes'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: /home/runner/.ccache
           key: ccache-seqno-${{ matrix.version }}-${{ steps.src.outputs.revkey }}-${{ github.run_id }}
