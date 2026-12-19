@@ -60,7 +60,7 @@
 # is what is protecting the build. See the bypass block below.
 #
 # ENV CONTRACT:
-#   KSU_FOLDER   KernelSU-Next tree (the dir holding kernel/)   [required]
+#   KSU_FOLDER   KernelSU tree: KernelSU-Next, tiann, SukiSU or BakaSU (the dir holding kernel/)   [required]
 #
 # Usage: fix_ksu_cfi_symbol_calls.sh
 set -euo pipefail
@@ -68,7 +68,7 @@ set -euo pipefail
 die() { echo "::error::$*" >&2; exit 1; }
 note() { echo "  $*"; }
 
-: "${KSU_FOLDER:?KSU_FOLDER is not set (KernelSU-Next tree)}"
+: "${KSU_FOLDER:?KSU_FOLDER is not set (KernelSU tree)}"
 [ -d "$KSU_FOLDER" ] || die "KSU_FOLDER='$KSU_FOLDER' is not a directory"
 
 SRC="$KSU_FOLDER/kernel/selinux/selinux.c"
@@ -78,7 +78,7 @@ KSUH="$KSU_FOLDER/kernel/include/ksu.h"
 echo "::group::KSU CFI symbol-call fix"
 note "tree: $KSU_FOLDER"
 
-[ -f "$SRC" ] || die "$SRC not found -- the KernelSU-Next layout changed; this fix needs re-targeting."
+[ -f "$SRC" ] || die "$SRC not found -- the KernelSU layout changed; this fix needs re-targeting."
 
 # Upstream's own fix, KernelSU-Next 1b2316be ("kernel: selinux: Bypass dynamic
 # wrappers conditionally"): under CONFIG_ANDROID the wrappers become
@@ -108,7 +108,7 @@ if [ "$raw_before" -eq 0 ]; then
     if grep -q 'ksu_resolve_symbol_for_functable_hook(' "$SRC"; then
         note "already resolver-safe (no raw find_kernel_symbol_exact calls left)"
     else
-        note "this KernelSU-Next predates 8b9d7a7a -- selinux.c calls the SELinux"
+        note "no kallsyms resolution here (KernelSU-Next 8b9d7a7a) -- selinux.c calls the SELinux"
         note "helpers directly and there is nothing to fix. Skipping."
         echo "::endgroup::"
         exit 0
