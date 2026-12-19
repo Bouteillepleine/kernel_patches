@@ -1163,8 +1163,16 @@ do_hookless() {
     # branch is also the better arrangement: a kernel build now pins to what was
     # actually released, not to whatever landed on a working branch this morning.
     # Default ref is `main`, that repo's default branch.
-    git clone --depth 1 -b "${NOMOUNT_REF:-main}" https://github.com/Bouteillepleine/NoMount-Suite.git "$NM_SRC" \
-        || die "could not clone the NoMount engine at ref '${NOMOUNT_REF:-main}' from Bouteillepleine/NoMount-Suite. It was Bouteillepleine/nomount@suite before, and kbuild@hookless before that; if something still passes nomount_ref=suite or =hookless, neither exists in this repo -- use 'main'."
+    # A 40-hex ref is a commit: -b takes only branches and tags.
+    if [[ "${NOMOUNT_REF:-}" =~ ^[0-9a-f]{40}$ ]]; then
+        { git init -q "$NM_SRC" \
+            && git -C "$NM_SRC" fetch -q --depth 1 https://github.com/Bouteillepleine/NoMount-Suite.git "$NOMOUNT_REF" \
+            && git -C "$NM_SRC" checkout -q FETCH_HEAD; } \
+        || die "could not fetch NoMount engine commit $NOMOUNT_REF from Bouteillepleine/NoMount-Suite."
+    else
+        git clone --depth 1 -b "${NOMOUNT_REF:-main}" https://github.com/Bouteillepleine/NoMount-Suite.git "$NM_SRC" \
+            || die "could not clone the NoMount engine at ref '${NOMOUNT_REF:-main}' from Bouteillepleine/NoMount-Suite. It was Bouteillepleine/nomount@suite before, and kbuild@hookless before that; if something still passes nomount_ref=suite or =hookless, neither exists in this repo -- use 'main'."
+    fi
     # RESOLVE the ref to a commit and record it. The comment above says a kernel
     # build "pins to what was actually released" -- a --depth 1 clone of `main`
     # does not pin anything: main moves, so two builds of the same
