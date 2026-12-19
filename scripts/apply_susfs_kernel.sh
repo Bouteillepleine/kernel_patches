@@ -322,6 +322,9 @@ do_verify() {
         note "susfs_selinux_lsm_setattr(): tsec is a cred_security_struct on this tree"
     fi
 
+    # 6.18 renumbered LOOKUP_*: susfs's ND_FLAGS_LOOKUP_LAST became LOOKUP_NO_MAGICLINKS.
+    python3 -I "$HERE/fix_susfs_nd_flags.py" . || die "ND_FLAGS_LOOKUP_LAST collides with LOOKUP_*"
+
     # The susfs preinit hooks in fs/exec.c are for KSU trees without their own.
     if grep -q '#ifndef KSU_NO_PREINIT' fs/exec.c && ! grep -q '^#define KSU_NO_PREINIT' fs/exec.c; then
         if grep -rqs 'ksu_setup_preinit_file' "$KSU_FOLDER/kernel"; then
