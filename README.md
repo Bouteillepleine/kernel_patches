@@ -1,5 +1,20 @@
-Credit to https://github.com/backslashxx for the Maphides!  69_hide_stuff.patch  
-https://github.com/backslashxx/msm8953-kernel/commit/9315cb76846ce2296bae2a597e0974ff35318585  
-https://github.com/backslashxx/msm8953-kernel/commit/5c7b57d439fd4879c6c59cd0c66f45d852e43202  
-https://github.com/backslashxx/msm8953-kernel/commit/ea7585f17ebf651f6621b50138b2dc9b0f3d7da5  
-https://github.com/backslashxx/msm8953-kernel/commit/54a13f9f771cf51eeda332c4bd9a2dffd1cede80  
+# kernel_patches
+
+Patches and helper scripts for the NoMount OnePlus kernel builders. The builders clone `main` at build time (or the ref given in `patches_ref`), so a change here is live on the next build.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `common/_ghost`, `common/_pathhide`, `common/_hook`, `common/_susfs` | NoMount cloak patches, applied by `scripts/apply_nomount_stack.sh` |
+| `common/cve/<kmi>` | CVE backports per KMI |
+| `common/kabi/<kmi>` | KABI slot fixes |
+| `common/bbrv3` | BBRv3 |
+| `common/droidspaces`, `common/ntsync` | Droidspaces and NTSync support |
+| `common/*.patch` | Kernel tweaks (`opt` config flag), unicode and misc fixes |
+| `common/vendor_modules`, `oneplus/module_overlay` | Vendor module handling |
+| `experimental` | BORE, ADIOS, vendor module blacklisting |
+| `next/susfs_fix_patches/<set>` | KernelSU-Next fix sets, picked by `enable_patch.sha256`, then by SUSFS version |
+| `oneplus/hmbird` | HMBIRD / fengchi patches (A16) |
+| `scripts` | Apply, surgery and verify scripts called by the builders |
+| `ccache` | ccache binary used by the builders |
