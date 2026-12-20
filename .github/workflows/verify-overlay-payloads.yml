@@ -1,0 +1,84 @@
+name: 🧩 verify module_overlay payloads load on their KMI
+
+# The builders embed oneplus/module_overlay/modules/inte_<android>-<kver>.ko only
+# on KMI_GENERATION=6 trees. A payload whose symbol CRCs do not match the kernel
+# fails to load, and inte sits in vendor_boot's modules.load.recovery, where
+# first-stage init treats any failed load as fatal: recovery and fastbootd stop
+# booting. This checks every payload against every gen6 stock CRC table in
+# common/kabi/<kver>/, so adding a new firmware's table answers "does the
+# embedded copy still load there" before a build ships it.
+#
+# Tables whose name or header says gen5 / android16-5 are skipped: the builders
+# never embed on gen5.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'oneplus/module_overlay/modules/**'
+      - 'common/kabi/**'
+      - '.github/workflows/verify-overlay-payloads.yml'
+  pull_request:
+    paths:
+      - 'oneplus/module_overlay/modules/**'
+      - 'common/kabi/**'
+      - '.github/workflows/verify-overlay-payloads.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check every payload against its KMI's gen6 CRC tables
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          fails=0; payloads=0
+          for ko in oneplus/module_overlay/modules/inte_*.ko; do
+            base=$(basename "$ko" .ko)
+            tag=${base#inte_}
+            av=${tag%-*}; kv=${tag##*-}
+            payloads=$((payloads+1))
+            echo "== $base (android=$av kver=$kv)"
+
+            vm=$(modinfo -F vermagic "$ko")
+            case "$vm" in
+              "$kv".*-"$av"-6-*) echo "  vermagic ok: ${vm%% *}" ;;
+              *) echo "::error file=$ko::vermagic '${vm%% *}' is not $av gen6, but the builders embed it only on gen6 trees"; fails=$((fails+1)); continue ;;
+            esac
+
+            modprobe --dump-modversions "$ko" | awk 'function h(x){sub(/^0[xX]/,"",x); x=tolower(x); while(length(x)<8) x="0" x; return x} {print $2"\t"h($1)}' | sort > need.tsv
+            echo "  imports: $(wc -l < need.tsv)"
+
+            tables=0
+            for t in common/kabi/"$kv"/*.crcs; do
+              if [[ "$(basename "$t")" == *gen5* ]] || head -5 "$t" | grep -qiE 'gen ?5|android16-5'; then
+                echo "  skip (gen5): $t"; continue
+              fi
+              tables=$((tables+1))
+              { grep -v '^#' "$t" || true; } | awk -F'\t' 'function h(x){sub(/^0[xX]/,"",x); x=tolower(x); while(length(x)<8) x="0" x; return x} NF>=2{print $1"\t"h($2)}' | sort -u > have.tsv
+              mism=$(join -t $'\t' need.tsv have.tsv | awk -F'\t' '$2!=$3{print $1" needs 0x"$2", table has 0x"$3}')
+              absent=$(join -t $'\t' -v1 need.tsv have.tsv | cut -f1)
+              if [ -n "$mism" ]; then
+                echo "::error file=$ko::$(printf '%s\n' "$mism" | wc -l) CRC mismatch(es) vs $t - this payload would not load there"
+                printf '    %s\n' "$mism"
+                fails=$((fails+1))
+              else
+                echo "  ok vs $t ($(join -t $'\t' need.tsv have.tsv | wc -l)/$(wc -l < need.tsv) checked)"
+              fi
+              if [ -n "$absent" ]; then
+                echo "::warning file=$ko::$(printf '%s\n' "$absent" | wc -l) import(s) not in $t, so not verifiable there: $(printf '%s' "$absent" | tr '\n' ' ')"
+              fi
+            done
+            if [ "$tables" = 0 ]; then
+              echo "::warning file=$ko::no gen6 CRC table under common/kabi/$kv/ - payload not checked"
+            fi
+          done
+          echo
+          echo "payloads: $payloads   failures: $fails"
+          [ "$fails" -eq 0 ] || exit 1

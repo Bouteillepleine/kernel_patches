@@ -18,6 +18,7 @@ on:
       - 'common/_hook/**'
       - 'common/_pathhide/**'
       - 'common/_ghost/**'
+      - 'oneplus/module_overlay/**'
       - '.github/workflows/verify-patches-oneplus.yml'
       - 'scripts/**'
   pull_request:
@@ -25,6 +26,7 @@ on:
       - 'common/_hook/**'
       - 'common/_pathhide/**'
       - 'common/_ghost/**'
+      - 'oneplus/module_overlay/**'
       - 'scripts/**'
   workflow_dispatch:
     inputs:
@@ -90,6 +92,7 @@ jobs:
         run: |
           set -uo pipefail
           KP="$PWD/common"
+          OV="$PWD/oneplus/module_overlay"
           fails=0; checked=0; skipped=0
           # Mirrors the builder's own selection (build-kernel/action.yml):
           #   audit_user always; selinuxfs_6_12/attr_6_12 on 6.12 else the base;
@@ -215,6 +218,38 @@ jobs:
               echo "::warning::$name @ ${rev:0:8}: no _ghost variant map for k=$kv - _ghost not checked on this tree"
               row="$row skip:ghost"
             fi
+            # module_overlay: builders apply it only where they embed a payload, which
+            # the KMI_GENERATION guard limits to gen6. A reject there is an error; on a
+            # variant nobody applies it is a warning.
+            case "$kv" in
+              5.10) av=android12 ;; 5.15) av=android13 ;; 6.1) av=android14 ;;
+              6.6) av=android15 ;; 6.12) av=android16 ;; *) av= ;;
+            esac
+            op="$OV/0001-module-Add-module-intercept-and-overlay-mechanism-${av}-${kv}.patch"
+            if [ -z "$av" ] || [ ! -f "$op" ]; then
+              row="$row n/a:overlay"
+            else
+              for f in $(grep '^--- a/' "$op" | sed 's|^--- a/||' | sort -u) build.config.constants; do
+                [ -s "$d/$f" ] && continue
+                mkdir -p "$d/$(dirname "$f")"
+                curl -sfL "https://raw.githubusercontent.com/OnePlusOSS/$name/$rev/$f" -o "$d/$f" || rm -f "$d/$f"
+              done
+              gen=$(sed -n 's/^KMI_GENERATION=//p' "$d/build.config.constants" 2>/dev/null)
+              live=0
+              if [ -f "$OV/modules/inte_${av}-${kv}.ko" ] && [ "$gen" = 6 ]; then live=1; fi
+              omiss=0
+              for f in $(grep '^--- a/' "$op" | sed 's|^--- a/||' | sort -u); do [ -s "$d/$f" ] || omiss=1; done
+              if [ "$omiss" = 1 ]; then
+                row="$row n/a:overlay"
+              elif (cd "$d" && patch -p1 --forward --dry-run < "$op" >/dev/null 2>&1); then
+                row="$row ok"
+              elif [ "$live" = 1 ]; then
+                row="$row ***overlay***"; bad=1
+              else
+                row="$row warn:overlay"
+                echo "::warning::$name @ ${rev:0:8} (k=$kv gen=${gen:-?}): unused module_overlay variant no longer applies"
+              fi
+            fi
             checked=$((checked+1))
             if [ "$bad" = 1 ]; then
               fails=$((fails+1))
@@ -227,4 +262,5 @@ jobs:
           echo "trees checked: $checked   failed: $fails   skipped: $skipped"
           [ "$fails" -eq 0 ] || { echo "::error::$fails tree(s) reject at least one patch - the builders will fail on these"; exit 1; }
           echo "every _hook/_pathhide patch applies on every tree the fleet builds,"
-          echo "and every _ghost family resolves to exactly one variant - the one its kernel version claims"
+          echo "and every _ghost family resolves to exactly one variant - the one its kernel version claims,"
+          echo "and the module_overlay patch applies on every tree a builder embeds a payload into"
