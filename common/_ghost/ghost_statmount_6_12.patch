@@ -21,6 +21,12 @@
 +	extern bool ghost_hidden_mount(struct vfsmount *mnt);
  
  	rwsem_assert_held(&namespace_sem);
+@@ -5402,4 +5406,4 @@
+ 		orig.mnt = lookup_mnt_in_ns(mnt_parent_id, ns);
+-		if (!orig.mnt)
++		if (!orig.mnt || ghost_hidden_mount(orig.mnt))
+ 			return -ENOENT;
+ 		orig.dentry = orig.mnt->mnt_root;
 @@ -5432,6 +5442,11 @@
  	for (ret = 0, r = first; r && nr_mnt_ids; r = listmnt_next(r, reverse)) {
  		if (r->mnt_id_unique == mnt_parent_id)
