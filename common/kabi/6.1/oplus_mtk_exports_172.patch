@@ -1,0 +1,241 @@
+Subject: [PATCH] 6.1.172 AOSP: add the OnePlus MediaTek exports
+
+The Nord CE5 .172 build uses AOSP kernel/common because OnePlus has not
+published .172 MediaTek source. OnePlus MediaTek trees add three binder
+desc hooks, the init_adjust_zone_wmark hook, android_vh_pcpu_rwsem_handler
+(no-op here, its body lives in a vendor file) and the fair_sched_class
+export, plus PG_protect and its mmflags name before the OEM page flags.
+Same code as the Nord CE5 tree, with the symbols in the oplus KMI list.
+---
+diff --git a/android/abi_gki_aarch64_oplus b/android/abi_gki_aarch64_oplus
+index 8683443..3d8a9f1 100644
+--- a/android/abi_gki_aarch64_oplus
++++ b/android/abi_gki_aarch64_oplus
+@@ -1,5 +1,6 @@
+ [abi_symbol_list]
+   address_space_init_once
++  android_vh_pcpu_rwsem_handler
+   bio_add_page
+   bio_associate_blkg
+   bio_put
+@@ -24,6 +25,7 @@
+   devres_destroy
+   down_read_trylock
+   drm_crtc_vblank_waitqueue
++  fair_sched_class
+   filp_close
+   finish_rcuwait
+   folio_add_lru
+@@ -138,6 +140,9 @@
+   __traceiter_android_rvh_rtmutex_force_update
+   __traceiter_android_vh_account_process_tick_gran
+   __traceiter_android_vh_account_task_time
++  __traceiter_android_vh_binder_desc_init
++  __traceiter_android_vh_binder_find_desc
++  __traceiter_android_vh_binder_set_desc_bit
+   __traceiter_android_vh_do_futex
+   __traceiter_android_vh_exit_check
+   __traceiter_android_vh_exit_signal_whether_wake
+@@ -148,6 +153,7 @@
+   __traceiter_android_vh_futex_wake_this
+   __traceiter_android_vh_futex_wake_traverse_plist
+   __traceiter_android_vh_futex_wake_up_q_finish
++  __traceiter_android_vh_init_adjust_zone_wmark
+   __traceiter_android_vh_record_mutex_lock_starttime
+   __traceiter_android_vh_record_pcpu_rwsem_starttime
+   __traceiter_android_vh_percpu_rwsem_wq_add
+@@ -263,6 +269,8 @@
+   __tracepoint_android_vh_account_process_tick_gran
+   __tracepoint_android_vh_account_task_time
+   __tracepoint_android_vh_alter_mutex_list_add
++  __tracepoint_android_vh_binder_desc_init
++  __tracepoint_android_vh_binder_find_desc
+   __tracepoint_android_vh_binder_free_proc
+   __tracepoint_android_vh_binder_has_special_work_ilocked
+   __tracepoint_android_vh_binder_has_work_ilocked
+@@ -279,12 +287,14 @@
+   __tracepoint_android_vh_binder_read_done
+   __tracepoint_android_vh_binder_select_worklist_ilocked
+   __tracepoint_android_vh_binder_select_special_worklist
++  __tracepoint_android_vh_binder_set_desc_bit
+   __tracepoint_android_vh_binder_spawn_new_thread
+   __tracepoint_android_vh_binder_thread_read
+   __tracepoint_android_vh_binder_thread_release
+   __tracepoint_android_vh_binder_wait_for_work
+   __tracepoint_android_vh_binder_detect_low_async_space
+   __tracepoint_android_vh_cgroup_set_task
++  __tracepoint_android_vh_init_adjust_zone_wmark
+   __tracepoint_android_vh_sched_move_task
+   __tracepoint_android_vh_reweight_entity
+   __tracepoint_android_vh_check_folio_look_around_ref
+diff --git a/drivers/android/binder.c b/drivers/android/binder.c
+index 7b56e59..c4a6181 100644
+--- a/drivers/android/binder.c
++++ b/drivers/android/binder.c
+@@ -1311,6 +1311,7 @@ static struct binder_ref *binder_get_ref_for_node_olocked(
+ 	struct rb_node *parent;
+ 	struct rb_node **p;
+ 	u32 desc;
++	bool create_desc = true;
+ 
+ retry:
+ 	p = &proc->refs_by_node.rb_node;
+@@ -1340,6 +1341,12 @@ retry:
+ 	rb_link_node(&new_ref->rb_node_node, parent, p);
+ 	rb_insert_color(&new_ref->rb_node_node, &proc->refs_by_node);
+ 
++	trace_android_vh_binder_find_desc(proc, &new_ref->data.desc,
++		&new_ref->rb_node_desc, &create_desc);
++
++	if (!create_desc)
++		goto skip_create_desc;
++
+ 	new_ref->data.desc = desc;
+ 	p = &proc->refs_by_desc.rb_node;
+ 	while (*p) {
+@@ -1356,6 +1363,7 @@ retry:
+ 	rb_link_node(&new_ref->rb_node_desc, parent, p);
+ 	rb_insert_color(&new_ref->rb_node_desc, &proc->refs_by_desc);
+ 
++skip_create_desc:
+ 	binder_node_lock(node);
+ 	hlist_add_head(&new_ref->node_entry, &node->refs);
+ 
+@@ -1382,6 +1390,7 @@ static void binder_cleanup_ref_olocked(struct binder_ref *ref)
+ 		dbitmap_clear_bit(dmap, ref->data.desc);
+ 	rb_erase(&ref->rb_node_desc, &ref->proc->refs_by_desc);
+ 	rb_erase(&ref->rb_node_node, &ref->proc->refs_by_node);
++	trace_android_vh_binder_set_desc_bit(ref->proc, ref->data.desc);
+ 
+ 	binder_node_inner_lock(ref->node);
+ 	if (ref->data.strong)
+@@ -6319,6 +6328,7 @@ static int binder_open(struct inode *nodp, struct file *filp)
+ 	INIT_LIST_HEAD(&proc_wrapper(proc)->delivered_freeze);
+ 	INIT_LIST_HEAD(&proc->waiting_threads);
+ 	filp->private_data = proc;
++	trace_android_vh_binder_desc_init(proc);
+ 
+ 	mutex_lock(&binder_procs_lock);
+ 	hlist_for_each_entry(itr, &binder_procs, proc_node) {
+diff --git a/drivers/android/vendor_hooks.c b/drivers/android/vendor_hooks.c
+index 0fe4ef5..096faf4 100644
+--- a/drivers/android/vendor_hooks.c
++++ b/drivers/android/vendor_hooks.c
+@@ -439,6 +439,9 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_binder_looper_exited);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_binder_spawn_new_thread);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_binder_has_special_work_ilocked);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_binder_detect_low_async_space);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_binder_find_desc);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_binder_set_desc_bit);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_binder_desc_init);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_delayacct_init);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_delayacct_tsk_init);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_delayacct_tsk_free);
+@@ -460,6 +463,7 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_io_statistics);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_usb_dev_suspend);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_usb_dev_resume);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_sound_usb_support_cpu_suspend);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_init_adjust_zone_wmark);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_hibernated_do_mem_alloc);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_hibernate_save_cmp_len);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_read_lazy_flag);
+diff --git a/include/linux/page-flags.h b/include/linux/page-flags.h
+index 1a01482..b096525 100644
+--- a/include/linux/page-flags.h
++++ b/include/linux/page-flags.h
+@@ -138,6 +138,7 @@ enum pageflags {
+ #ifdef CONFIG_KASAN_HW_TAGS
+ 	PG_skip_kasan_poison,
+ #endif
++	PG_protect,		/* OnePlus BLOCKIO_UX_OPT bit, kept so the OEM bits match stock */
+ #ifdef CONFIG_64BIT
+ 	PG_oem_reserved_1,
+ 	PG_oem_reserved_2,
+diff --git a/include/trace/events/mmflags.h b/include/trace/events/mmflags.h
+index bfe8d11..4c2fb6e 100644
+--- a/include/trace/events/mmflags.h
++++ b/include/trace/events/mmflags.h
+@@ -138,6 +138,7 @@ IF_HAVE_PG_HWPOISON(PG_hwpoison,	"hwpoison"	)		\
+ IF_HAVE_PG_IDLE(PG_young,		"young"		)		\
+ IF_HAVE_PG_IDLE(PG_idle,		"idle"		)		\
+ IF_HAVE_PG_ARCH_2(PG_arch_2,		"arch_2"	)		\
++,{1UL << PG_protect,		"protect"	}		\
+ IF_HAVE_PG_OEM_RESERVED(oem_reserved_1)					\
+ IF_HAVE_PG_OEM_RESERVED(oem_reserved_2)					\
+ IF_HAVE_PG_OEM_RESERVED(oem_reserved_3)					\
+diff --git a/include/trace/hooks/binder.h b/include/trace/hooks/binder.h
+index 93641ce..f8cda5a 100644
+--- a/include/trace/hooks/binder.h
++++ b/include/trace/hooks/binder.h
+@@ -147,6 +147,16 @@ DECLARE_HOOK(android_vh_binder_spawn_new_thread,
+ DECLARE_HOOK(android_vh_binder_has_special_work_ilocked,
+ 	TP_PROTO(struct binder_thread *thread, bool do_proc_work, bool *has_work),
+ 	TP_ARGS(thread, do_proc_work, has_work));
++DECLARE_HOOK(android_vh_binder_find_desc,
++	TP_PROTO(struct binder_proc *proc, uint32_t *ref_desc,
++		struct rb_node *nd_desc, bool *loop),
++	TP_ARGS(proc, ref_desc, nd_desc, loop));
++DECLARE_HOOK(android_vh_binder_set_desc_bit,
++	TP_PROTO(struct binder_proc *proc, uint32_t ref_desc),
++	TP_ARGS(proc, ref_desc));
++DECLARE_HOOK(android_vh_binder_desc_init,
++	TP_PROTO(struct binder_proc *proc),
++	TP_ARGS(proc));
+ #endif /* _TRACE_HOOK_BINDER_H */
+ /* This part must be outside protection */
+ #include <trace/define_trace.h>
+diff --git a/include/trace/hooks/mm.h b/include/trace/hooks/mm.h
+index 256f37a..521f93a 100644
+--- a/include/trace/hooks/mm.h
++++ b/include/trace/hooks/mm.h
+@@ -272,6 +272,9 @@ DECLARE_HOOK(android_vh_slab_folio_alloced,
+ DECLARE_HOOK(android_vh_kmalloc_large_alloced,
+ 	TP_PROTO(struct page *page, unsigned int order, gfp_t flags),
+ 	TP_ARGS(page, order, flags));
++DECLARE_HOOK(android_vh_init_adjust_zone_wmark,
++	TP_PROTO(struct zone *zone, u64 interval),
++	TP_ARGS(zone, interval));
+ DECLARE_HOOK(android_vh_tune_fault_around_bytes,
+ 	TP_PROTO(unsigned long *fault_around_bytes),
+ 	TP_ARGS(fault_around_bytes));
+diff --git a/kernel/locking/percpu-rwsem.c b/kernel/locking/percpu-rwsem.c
+index 37f5f1f..0da8bf7 100644
+--- a/kernel/locking/percpu-rwsem.c
++++ b/kernel/locking/percpu-rwsem.c
+@@ -13,6 +13,12 @@
+ 
+ #include <trace/hooks/dtask.h>
+ 
++void android_vh_pcpu_rwsem_handler(u64 sem, struct task_struct *tsk, unsigned long j);
++void android_vh_pcpu_rwsem_handler(u64 sem, struct task_struct *tsk, unsigned long j)
++{
++}
++EXPORT_SYMBOL(android_vh_pcpu_rwsem_handler);
++
+ /*
+  * trace_android_vh_record_pcpu_rwsem_starttime  is called in
+  * include/linux/percpu-rwsem.h by including include/hooks/dtask.h, which
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index cb99731..bf29364 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -343,6 +343,7 @@ static u64 __calc_delta(u64 delta_exec, unsigned long weight, struct load_weight
+ 
+ 
+ const struct sched_class fair_sched_class;
++EXPORT_SYMBOL_GPL(fair_sched_class);
+ 
+ /**************************************************************
+  * CFS operations on generic schedulable entities:
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 9a1382d..c4824bb 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -9172,6 +9172,7 @@ static void __setup_per_zone_wmarks(void)
+ 		zone->_watermark[WMARK_LOW]  = min_wmark_pages(zone) + tmp;
+ 		zone->_watermark[WMARK_HIGH] = low_wmark_pages(zone) + tmp;
+ 		zone->_watermark[WMARK_PROMO] = high_wmark_pages(zone) + tmp;
++		trace_android_vh_init_adjust_zone_wmark(zone, tmp);
+ 		trace_mm_setup_per_zone_wmarks(zone);
+ 
+ 		spin_unlock_irqrestore(&zone->lock, flags);
