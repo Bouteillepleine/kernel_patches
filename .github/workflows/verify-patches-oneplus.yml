@@ -258,7 +258,7 @@ jobs:
                 mkdir -p "$d/$(dirname "$f")"
                 tget "$f" "$d/$f"
               done
-              gen=$(sed -n 's/^KMI_GENERATION=//p' "$d/build.config.constants" 2>/dev/null)
+              gen=$(sed -n 's/^KMI_GENERATION=//p' "$d/build.config.constants" 2>/dev/null || true)
               live=0
               if [ -f "$OV/modules/inte_${av}-${kv}.ko" ] && [ "$gen" = 6 ]; then live=1; fi
               omiss=0
