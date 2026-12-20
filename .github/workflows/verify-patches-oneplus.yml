@@ -109,12 +109,22 @@ jobs:
           # by apply_first_of, so a family is green when EXACTLY ONE variant
           # applies and it is the one this kernel version claims -- not when all
           # of them do.
+          # The *_gki_w manifests pin kernel/common on remote="aosp" (SNAPDRAGON
+          # 6.12, OP16 6.18, OP11R 5.10, ...); those builds compile AOSP common, so
+          # they are checked against it rather than skipped. The rest are OnePlusOSS.
+          tget() {  # $1 = path in the tree, $2 = output file; uses $name/$rev
+            mkdir -p "$(dirname "$2")"
+            case "$name" in
+              kernel/common) curl -sfL --retry 3 "https://android.googlesource.com/kernel/common/+/$rev/$1?format=TEXT" | base64 -d > "$2" 2>/dev/null ;;
+              *) curl -sfL "https://raw.githubusercontent.com/OnePlusOSS/$name/$rev/$1" -o "$2" ;;
+            esac || rm -f "$2"
+          }
           gfetch() {  # $1 = patch basename under common/_ghost; uses $d/$name/$rev
             local f
             for f in $(grep '^--- a/' "$KP/_ghost/$1" | sed 's|^--- a/||' | sort -u); do
               [ -s "$d/$f" ] && continue
               mkdir -p "$d/$(dirname "$f")"
-              curl -sfL "https://raw.githubusercontent.com/OnePlusOSS/$name/$rev/$f" -o "$d/$f" || rm -f "$d/$f"
+              tget "$f" "$d/$f"
             done
           }
           ghave() {   # $1 = patch basename; every file it touches present?
@@ -152,15 +162,29 @@ jobs:
           while read -r name rev; do
             [ -n "$name" ] || continue
             d=".verify/t/$name-${rev:0:8}"; mkdir -p "$d"
-            mk=$(curl -sfL "https://raw.githubusercontent.com/OnePlusOSS/$name/$rev/Makefile" | head -5) || true
+            tget Makefile "$d/Makefile"
+            mk=$(head -5 "$d/Makefile" 2>/dev/null) || true
             kv=$(printf '%s' "$mk" | awk '/^VERSION/{v=$3}/^PATCHLEVEL/{p=$3}END{if(v!="")print v"."p}')
             if [ -z "$kv" ]; then echo "::warning::cannot read kernel version for $name@${rev:0:8} - skipped"; skipped=$((skipped+1)); continue; fi
-            case "$kv" in 6.12) attr=hide_selinux_attr_6_12.patch ;; *) attr=hide_selinux_attr.patch ;; esac
-            case "$kv" in 6.6|6.12) sfs=hide_selinux_selinuxfs_6_12.patch ;; *) sfs=hide_selinux_selinuxfs_5_10.patch ;; esac
-            case "$kv" in 6.6|6.12) audit=quiet_selinux_audit.patch ;; *) audit=quiet_selinux_audit_legacy.patch ;; esac
+            # Same picks as do_hook()/do_pathhide() in scripts/apply_nomount_stack.sh.
+            case "$kv" in
+              6.12|6.18) attr=hide_selinux_attr_6_12.patch ;; 6.6) attr=hide_selinux_attr_6_6.patch ;;
+              5.10|5.15|6.1) attr=hide_selinux_attr_5_10.patch ;; *) attr=hide_selinux_attr.patch ;;
+            esac
+            case "$kv" in 6.6|6.12|6.18) sfs=hide_selinux_selinuxfs_6_12.patch ;; *) sfs=hide_selinux_selinuxfs_5_10.patch ;; esac
+            case "$kv" in 6.6|6.12|6.18) audit=quiet_selinux_audit.patch ;; *) audit=quiet_selinux_audit_legacy.patch ;; esac
+            ph="pathhide_${kv}_integration.patch"
+            if [ "$kv" = 6.12 ]; then
+              tget fs/proc/task_mmu.c "$d/fs/proc/task_mmu.c"
+              if grep -q 'vma_data_pages' "$d/fs/proc/task_mmu.c" 2>/dev/null; then
+                ph=pathhide_6.12_gki_integration.patch
+                grep -q 'struct proc_maps_locking_ctx' "$d/fs/proc/task_mmu.c" && ph=pathhide_6.12_lockctx_integration.patch
+              fi
+            fi
+            mkv="$kv"; [ "$kv" != 6.18 ] || mkv=6.12
             set -- \
-              "_pathhide/pathhide_${kv}_integration.patch" \
-              "_pathhide/pathhide_mapfiles_${kv}_integration.patch" \
+              "_pathhide/$ph" \
+              "_pathhide/pathhide_mapfiles_${mkv}_integration.patch" \
               "_hook/$attr" "_hook/$sfs" \
               "_hook/$audit"
             row=""; bad=0
@@ -170,7 +194,7 @@ jobs:
               for f in $(grep '^--- a/' "$KP/$p" | sed 's|^--- a/||' | sort -u); do
                 [ -f "$d/$f" ] && continue
                 mkdir -p "$d/$(dirname "$f")"
-                curl -sfL "https://raw.githubusercontent.com/OnePlusOSS/$name/$rev/$f" -o "$d/$f" || rm -f "$d/$f"
+                tget "$f" "$d/$f"
               done
               missing=0
               for f in $(grep '^--- a/' "$KP/$p" | sed 's|^--- a/||' | sort -u); do
@@ -232,7 +256,7 @@ jobs:
               for f in $(grep '^--- a/' "$op" | sed 's|^--- a/||' | sort -u) build.config.constants; do
                 [ -s "$d/$f" ] && continue
                 mkdir -p "$d/$(dirname "$f")"
-                curl -sfL "https://raw.githubusercontent.com/OnePlusOSS/$name/$rev/$f" -o "$d/$f" || rm -f "$d/$f"
+                tget "$f" "$d/$f"
               done
               gen=$(sed -n 's/^KMI_GENERATION=//p' "$d/build.config.constants" 2>/dev/null)
               live=0
