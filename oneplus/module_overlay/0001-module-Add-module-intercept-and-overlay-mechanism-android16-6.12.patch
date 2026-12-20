@@ -37,13 +37,13 @@ Interception only engages when a matching embedded module is present; the
 module loading path is otherwise untouched.
 ---
  kernel/module/Makefile                        |   1 +
- kernel/module/main.c                          |  57 +++++++++
+ kernel/module/main.c                          |  60 +++++++++
  kernel/module/module_overlay/Makefile         |  14 +++
  .../module/module_overlay/convert_overlay.sh  | 117 ++++++++++++++++++
  .../module/module_overlay/module_intercept.c  |  89 +++++++++++++
  kernel/module/module_overlay/modules/.gitkeep |   0
  kernel/module/module_overlay/overlay_files.h  |  21 ++++
- 7 files changed, 299 insertions(+)
+ 7 files changed, 302 insertions(+)
  create mode 100644 kernel/module/module_overlay/Makefile
  create mode 100755 kernel/module/module_overlay/convert_overlay.sh
  create mode 100644 kernel/module/module_overlay/module_intercept.c
@@ -71,7 +71,7 @@ index 2de2981..318f330 100644
  
  #define CREATE_TRACE_POINTS
  #include <trace/events/module.h>
-@@ -3350,6 +3351,62 @@ static int load_module(struct load_info *info, const char __user *uargs,
+@@ -3350,6 +3351,65 @@ static int load_module(struct load_info *info, const char __user *uargs,
  	if (err)
  		goto free_copy;
  
@@ -106,6 +106,9 @@ index 2de2981..318f330 100644
 +		 */
 +		free_copy(info, flags);
 +		flags &= ~MODULE_INIT_COMPRESSED_FILE;
++		/* name points into the freed copy; sig_ok was the caller's */
++		info->name = NULL;
++		info->sig_ok = false;
 +
 +		info->hdr = image;
 +		info->len = image_len;
