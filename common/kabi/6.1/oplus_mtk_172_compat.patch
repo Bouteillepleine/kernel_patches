@@ -1,0 +1,130 @@
+Subject: [PATCH] 6.1 MediaTek: .172 module compat for Nord CE5 A17 IN
+
+Nord CE5 A17 IN ships 6.1.172 modules. On the 6.1.157 CE5 tree they
+miss __tty_port_tty_hangup (cdc-acm, rfcomm, usbserial), finish_rcuwait
+(exported but trimmed from the KMI) and the resched_curr_lazy and
+restore_curr_resched hooks (oplus_locking_strategy). Add the .172
+__tty_port_tty_hangup, list the symbols, and export the two lazy hooks
+with no caller so the module loads with its lazy preemption idle.
+Apply after oplus_lock_hooks_a17.
+---
+diff --git a/android/abi_gki_aarch64_oplus b/android/abi_gki_aarch64_oplus
+index 315320c..be36102 100755
+--- a/android/abi_gki_aarch64_oplus
++++ b/android/abi_gki_aarch64_oplus
+@@ -29,6 +29,7 @@
+   down_read_trylock
+   drm_crtc_vblank_waitqueue
+   filp_close
++  finish_rcuwait
+   folio_add_lru
+   folio_mapping
+   folio_referenced
+@@ -185,6 +186,8 @@
+   __traceiter_android_vh_binder_wait_for_work
+   __traceiter_android_vh_binder_detect_low_async_space
+   __traceiter_android_vh_cgroup_set_task
++  __traceiter_android_vh_resched_curr_lazy
++  __traceiter_android_vh_restore_curr_resched
+   __traceiter_android_vh_rwsem_wakeup_patch
+   __traceiter_android_vh_sched_move_task
+   __traceiter_android_vh_reweight_entity
+@@ -295,6 +298,8 @@
+   __tracepoint_android_vh_lock_task_exit
+   __tracepoint_android_vh_lock_task_fork
+   __tracepoint_android_vh_mutex_wakeup_patch
++  __tracepoint_android_vh_resched_curr_lazy
++  __tracepoint_android_vh_restore_curr_resched
+   __tracepoint_android_vh_rwsem_wakeup_patch
+   __tracepoint_android_vh_sched_move_task
+   __tracepoint_android_vh_reweight_entity
+@@ -390,6 +395,7 @@
+   __tracepoint_android_vh_copy_process
+   __trace_puts
+   try_to_free_mem_cgroup_pages
++  __tty_port_tty_hangup
+   typec_mux_get_drvdata
+   unregister_memory_notifier
+   unregister_tcf_proto_ops
+diff --git a/drivers/android/vendor_hooks.c b/drivers/android/vendor_hooks.c
+index f02def5..3fb9eae 100755
+--- a/drivers/android/vendor_hooks.c
++++ b/drivers/android/vendor_hooks.c
+@@ -299,6 +299,8 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_alter_mutex_list_add);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mutex_unlock_slowpath);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_should_fault_around);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rwsem_wake_finish);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_resched_curr_lazy);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_restore_curr_resched);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_clear_curr_lazy);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lock_delay_schedule);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lock_task_fork);
+diff --git a/drivers/tty/tty_port.c b/drivers/tty/tty_port.c
+index 6b6f75c..58f7ee6 100644
+--- a/drivers/tty/tty_port.c
++++ b/drivers/tty/tty_port.c
+@@ -411,6 +411,20 @@ void tty_port_hangup(struct tty_port *port)
+ }
+ EXPORT_SYMBOL(tty_port_hangup);
+ 
++void __tty_port_tty_hangup(struct tty_port *port, bool check_clocal, bool async)
++{
++	struct tty_struct *tty = tty_port_tty_get(port);
++
++	if (tty && (!check_clocal || !C_CLOCAL(tty))) {
++		if (async)
++			tty_hangup(tty);
++		else
++			tty_vhangup(tty);
++	}
++	tty_kref_put(tty);
++}
++EXPORT_SYMBOL_GPL(__tty_port_tty_hangup);
++
+ /**
+  * tty_port_tty_hangup - helper to hang up a tty
+  * @port: tty port
+@@ -418,11 +432,7 @@ EXPORT_SYMBOL(tty_port_hangup);
+  */
+ void tty_port_tty_hangup(struct tty_port *port, bool check_clocal)
+ {
+-	struct tty_struct *tty = tty_port_tty_get(port);
+-
+-	if (tty && (!check_clocal || !C_CLOCAL(tty)))
+-		tty_hangup(tty);
+-	tty_kref_put(tty);
++	__tty_port_tty_hangup(port, check_clocal, true);
+ }
+ EXPORT_SYMBOL_GPL(tty_port_tty_hangup);
+ 
+diff --git a/include/linux/tty_port.h b/include/linux/tty_port.h
+index eb50294..7a3f95f 100644
+--- a/include/linux/tty_port.h
++++ b/include/linux/tty_port.h
+@@ -239,6 +239,7 @@ int tty_port_carrier_raised(struct tty_port *port);
+ void tty_port_raise_dtr_rts(struct tty_port *port);
+ void tty_port_lower_dtr_rts(struct tty_port *port);
+ void tty_port_hangup(struct tty_port *port);
++void __tty_port_tty_hangup(struct tty_port *port, bool check_clocal, bool async);
+ void tty_port_tty_hangup(struct tty_port *port, bool check_clocal);
+ void tty_port_tty_wakeup(struct tty_port *port);
+ int tty_port_block_til_ready(struct tty_port *port, struct tty_struct *tty,
+diff --git a/include/trace/hooks/dtask.h b/include/trace/hooks/dtask.h
+index 4c13c23..2161ab4 100755
+--- a/include/trace/hooks/dtask.h
++++ b/include/trace/hooks/dtask.h
+@@ -145,6 +145,14 @@ DECLARE_HOOK(android_vh_mutex_wakeup_patch,
+ 	TP_PROTO(struct mutex *lock),
+ 	TP_ARGS(lock));
+ 
++DECLARE_HOOK(android_vh_resched_curr_lazy,
++	TP_PROTO(struct rq *rq, bool *skip_preempt),
++	TP_ARGS(rq, skip_preempt));
++
++DECLARE_HOOK(android_vh_restore_curr_resched,
++	TP_PROTO(unsigned long *flags, int *lazy_flag),
++	TP_ARGS(flags, lazy_flag));
++
+ DECLARE_HOOK(android_vh_clear_curr_lazy,
+ 	TP_PROTO(struct task_struct *tsk),
+ 	TP_ARGS(tsk));
