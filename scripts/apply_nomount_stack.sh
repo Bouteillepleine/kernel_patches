@@ -1129,6 +1129,8 @@ verify_ghost() {
             "_ghost: the statmount(2) guard is not inside do_statmount() -- a hide-listed uid reads the module bind's root and mountpoint from one syscall, and mountinfo already denies it, so the two views disagree"
         infn "$d/fs/namespace.c" '^static ssize_t do_listmount' 'ghost_hidden_mount(&r->mnt))' \
             "_ghost: the listmount(2) guard is not inside do_listmount() -- the hidden mount's id is still emitted, and statmount then answers for an id the caller was handed"
+        infn "$d/fs/namespace.c" '^static ssize_t do_listmount' 'ghost_hidden_mount(orig.mnt))' \
+            "_ghost: the listmount(2) parent guard is not inside do_listmount() -- listing under the hidden mount's id succeeds with no children where an id that never existed answers ENOENT, so a sweep finds the mount the list leaves out"
     fi
     echo "_ghost: verified (no CONFIG symbol by design -- see README)"
 }
@@ -1786,8 +1788,9 @@ do_ghost() {
     # on CPH2747 6.12.69 as a hide-listed uid: mountinfo showed no module bind while
     # statmount handed over root=/adb/modules/zygisk_lsposed/bin/dex2oat64 -- the two
     # views disagreeing for one caller, which is a stronger tell than the leak was.
-    # do_listmount() drops the mount before its id is emitted and do_statmount()
-    # answers -ENOENT, the same as for an id that never existed. Optional because
+    # do_listmount() drops the mount before its id is emitted, and both do_statmount()
+    # and do_listmount()'s parent lookup answer -ENOENT for it, the same as for an id
+    # that never existed. Optional because
     # nothing below 6.8 has the syscalls for the anchors to fit.
     # 6.18 has the syscalls on every tree, so its variant is not optional.
     if [ "$KERNEL_VER" = 6.18 ]; then

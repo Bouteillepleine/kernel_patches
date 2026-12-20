@@ -25,6 +25,12 @@
  	rwsem_assert_held(&namespace_sem);
  
  	ret = grab_requested_root(ns, &kls->root);
+@@ -5865,4 +5869,4 @@ static ssize_t do_listmount(struct klistmount *kls, bool reverse)
+ 		orig.mnt = lookup_mnt_in_ns(mnt_parent_id, ns);
+-		if (!orig.mnt)
++		if (!orig.mnt || ghost_hidden_mount(orig.mnt))
+ 			return -ENOENT;
+ 		orig.dentry = orig.mnt->mnt_root;
 @@ -5895,6 +5899,11 @@ static ssize_t do_listmount(struct klistmount *kls, bool reverse)
  	for (ret = 0, r = first; r && nr_mnt_ids; r = listmnt_next(r, reverse)) {
  		if (r->mnt_id_unique == mnt_parent_id)
