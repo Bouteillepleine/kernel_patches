@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Bouteillepleine <76688492+Bouteillepleine@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH] ECS: one-pass keys, module and string configs, per-object
+ records, atomic writes
+
+---
+ src/ccache/ccache.cpp | 98 +++++++++++++++++++++++--------------------
+ 1 file changed, 52 insertions(+), 46 deletions(-)
+
+diff --git a/src/ccache/ccache.cpp b/src/ccache/ccache.cpp
+index 5df19e45..a397042f 100644
+--- a/src/ccache/ccache.cpp
++++ b/src/ccache/ccache.cpp
+@@ -25,6 +25,7 @@
+ #include <ccache/compiler/msvc.hpp>
+ #include <ccache/compopt.hpp>
+ #include <ccache/context.hpp>
++#include <ccache/core/atomicfile.hpp>
+ #include <ccache/core/cacheentry.hpp>
+ #include <ccache/core/common.hpp>
+ #include <ccache/core/exceptions.hpp>
+@@ -224,8 +225,10 @@ kernel_ecs_source_key(const Context& ctx, const fs::path& source_abs_path)
+                                ? core::make_relative_path(ctx, source_abs_path)
+                                : ctx.args_info.input_file;
+   Hash hash;
+-  hash.hash_delimiter("kernel-ecs-source-v2");
++  hash.hash_delimiter("kernel-ecs-source-v3");
+   hash.hash(portable_path_key(source_identity));
++  hash.hash_delimiter("object");
++  hash.hash(portable_path_key(ctx.args_info.output_obj));
+   return util::format_base16(hash.digest());
+ }
+ 
+@@ -266,13 +269,14 @@ parse_autoconf_values(const fs::path& autoconf_path)
+     if (!line.starts_with("#define CONFIG_")) {
+       continue;
+     }
+-    auto parts =
+-      util::split_into_views(line, " \t", util::Tokenizer::Mode::skip_empty);
+-    if (parts.size() >= 3) {
+-      values.emplace(std::string(parts[1]), std::string(parts[2]));
+-    } else if (parts.size() == 2) {
+-      values.emplace(std::string(parts[1]), "1");
+-    }
++    const auto rest = line.substr(strlen("#define "));
++    const auto name_end = rest.find_first_of(" \t");
++    const auto name = rest.substr(0, name_end);
++    const auto value = name_end == std::string_view::npos
++                         ? std::string_view()
++                         : util::strip_whitespace(rest.substr(name_end));
++    values.emplace(std::string(name),
++                   value.empty() ? std::string("1") : std::string(value));
+   }
+   return values;
+ }
+@@ -306,6 +310,19 @@ extract_config_tokens(std::string_view content,
+   }
+ }
+ 
++tl::expected<void, std::string>
++write_file_atomically(const fs::path& path, std::string_view data)
++{
++  try {
++    core::AtomicFile file(path, core::AtomicFile::Mode::text);
++    file.write(data);
++    file.commit();
++  } catch (const core::Error& e) {
++    return tl::unexpected(std::string(e.what()));
++  }
++  return {};
++}
++
+ bool
+ load_header_config_cache(const fs::path& cache_path,
+                          std::string_view content_digest,
+@@ -351,7 +368,7 @@ store_header_config_cache(const fs::path& cache_path,
+     output += FMT("config {}\n", config);
+   }
+   std::ignore = fs::create_directories(cache_path.parent_path());
+-  auto result = util::write_file(cache_path, output);
++  auto result = write_file_atomically(cache_path, output);
+   if (!result) {
+     LOG("Failed to write kernel ECS header cache {}: {}",
+         cache_path,
+@@ -360,19 +377,22 @@ store_header_config_cache(const fs::path& cache_path,
+ }
+ 
+ std::vector<std::string>
+-extract_configs_with_cache(const Context& ctx,
+-                           const std::vector<fs::path>& files)
++extract_configs_with_cache(
++  const Context& ctx,
++  const std::vector<std::pair<fs::path, std::string>>& files)
+ {
+   std::unordered_set<std::string> all_configs;
+   const fs::path header_cache_dir = kernel_ecs_root(ctx) / "header_configs";
+ 
+-  for (const auto& file : files) {
++  for (const auto& [file, known_digest] : files) {
+     const fs::path abs_path = absolutize_path(ctx, file);
+     if (!fs::is_regular_file(abs_path)) {
+       continue;
+     }
+ 
+-    auto content_digest = hash_file_hex(abs_path);
++    auto content_digest = known_digest.empty()
++                            ? hash_file_hex(abs_path)
++                            : std::optional<std::string>(known_digest);
+     if (!content_digest) {
+       continue;
+     }
+@@ -405,21 +425,17 @@ compute_ecs_hash(
+   const std::unordered_map<std::string, std::string>& autoconf_values)
+ {
+   Hash hash;
+-  hash.hash_delimiter("kernel-ecs-v1");
++  hash.hash_delimiter("kernel-ecs-v2");
+   for (const auto& config : configs) {
+     hash.hash_delimiter(config);
+-    const auto it = autoconf_values.find(config);
+-    hash.hash(it == autoconf_values.end() ? "UNDEFINED" : it->second);
++    for (const auto& name : {config, config + "_MODULE"}) {
++      const auto it = autoconf_values.find(name);
++      hash.hash(it == autoconf_values.end() ? "UNDEFINED" : it->second);
++    }
+   }
+   return util::format_base16(hash.digest());
+ }
+ 
+-fs::path
+-deps_record_path_legacy(const Context& ctx, const fs::path& source_abs_path)
+-{
+-  return kernel_ecs_root(ctx) / "deps" / (path_key(source_abs_path) + ".txt");
+-}
+-
+ fs::path
+ deps_record_path(const Context& ctx, const fs::path& source_abs_path)
+ {
+@@ -434,10 +450,6 @@ load_kernel_ecs_record(const Context& ctx,
+ {
+   auto text =
+     util::read_file<std::string>(deps_record_path(ctx, source_abs_path));
+-  if (!text) {
+-    text = util::read_file<std::string>(
+-      deps_record_path_legacy(ctx, source_abs_path));
+-  }
+   if (!text) {
+     return false;
+   }
+@@ -498,21 +510,10 @@ store_kernel_ecs_record(const Context& ctx,
+   }
+ 
+   const fs::path path = deps_record_path(ctx, source_abs_path);
+-  const fs::path legacy_path = deps_record_path_legacy(ctx, source_abs_path);
+   std::ignore = fs::create_directories(path.parent_path());
+-
+-  auto write_record = [&](const fs::path& target_path) {
+-    auto result = util::write_file(target_path, output);
+-    if (!result) {
+-      LOG("Failed to write kernel ECS deps cache {}: {}",
+-          target_path,
+-          result.error());
+-    }
+-  };
+-
+-  write_record(path);
+-  if (legacy_path != path) {
+-    write_record(legacy_path);
++  auto result = write_file_atomically(path, output);
++  if (!result) {
++    LOG("Failed to write kernel ECS deps cache {}: {}", path, result.error());
+   }
+ }
+ 
+@@ -707,13 +708,14 @@ learn_kernel_ecs(Context& ctx)
+     return;
+   }
+ 
+-  std::vector<fs::path> files_to_scan;
+-  files_to_scan.push_back(source_abs_path);
+-  for (const auto& [path, _digest] : ctx.included_files) {
++  std::vector<std::pair<fs::path, std::string>> files_to_scan;
++  files_to_scan.emplace_back(source_abs_path, *source_digest);
++  for (const auto& [path, digest] : ctx.included_files) {
+     if (is_generated_autoconf_path(path)) {
+       continue;
+     }
+-    files_to_scan.push_back(absolutize_path(ctx, path));
++    files_to_scan.emplace_back(absolutize_path(ctx, path),
++                               util::format_base16(digest));
+   }
+ 
+   std::vector<std::string> configs =
+@@ -2094,7 +2096,9 @@ hash_compiler(const Context& ctx,
+               const fs::path& path,
+               bool allow_command)
+ {
+-  if (ctx.kernel_compiling && ctx.kernel_ecs_anchor_digest) {
++  // Kernel builds key on the same hash with or without an ECS anchor, so the
++  // first compile is stored where later anchored lookups find it.
++  if (ctx.kernel_compiling) {
+     return {};
+   }
+   if (ctx.config.compiler_check() == "none") {
+@@ -3648,7 +3652,9 @@ do_cache_compilation(Context& ctx)
+       TRY_ASSIGN(bool hit,
+                  from_cache(ctx, FromCacheCallMode::direct, *result_key));
+       if (hit) {
+-        learn_kernel_ecs(ctx);
++        if (!ctx.kernel_ecs_anchor_digest) {
++          learn_kernel_ecs(ctx);
++        }
+         return Statistic::direct_cache_hit;
+       }
+ 

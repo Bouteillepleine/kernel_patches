@@ -18,3 +18,4 @@ Patches and helper scripts for the NoMount OnePlus kernel builders. The builders
 | `oneplus/hmbird` | HMBIRD / fengchi patches (A16) |
 | `scripts` | Apply, surgery and verify scripts called by the builders |
 | `ccache` | ccache binary used by the builders |
+| `ccache/ecs`, `.github/workflows/build-ccache.yml`, `ccache-ecs-*` releases | [ccache-ECS](https://github.com/cctv18/ccache-ECS) by cctv18 with our fixes, built from source for the builders |

@@ -1,0 +1,142 @@
+name: Build ccache-ECS
+
+on:
+  workflow_dispatch:
+    inputs:
+      ecs_ref:
+        description: 'cctv18/ccache-ECS commit to build (40-char SHA)'
+        required: true
+        default: '4be18dd2caa0679363f46b6b8676ea4f5a881847'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: ubuntu-24.04
+    # glibc 2.28 floor, so the binary runs on every Ubuntu runner image
+    container: almalinux:8
+    timeout-minutes: 45
+    env:
+      ECS_REF: ${{ inputs.ecs_ref }}
+    outputs:
+      patch_id: ${{ steps.patch.outputs.patch_id }}
+    steps:
+      - name: Install toolchain
+        run: |
+          dnf install -y -q dnf-plugins-core
+          dnf config-manager --set-enabled powertools
+          dnf install -y -q epel-release
+          dnf install -y -q --setopt=install_weak_deps=False --setopt=tsflags=nodocs \
+            cmake gcc gcc-c++ gcc-toolset-11 git ninja-build diffutils which python3 findutils file
+
+      - name: Check ref
+        shell: bash
+        run: '[[ "$ECS_REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ecs_ref must be a 40-char SHA"; exit 1; }'
+
+      - name: Check out ccache-ECS
+        uses: actions/checkout@v6
+        with:
+          repository: cctv18/ccache-ECS
+          ref: ${{ inputs.ecs_ref }}
+          path: src
+          persist-credentials: false
+
+      - name: Check out patches
+        uses: actions/checkout@v6
+        with:
+          path: kp
+          sparse-checkout: ccache/ecs
+          persist-credentials: false
+
+      - name: Apply patches
+        id: patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD/src"
+          for p in kp/ccache/ecs/*.patch; do git -C src apply --verbose "$PWD/$p"; done
+          id=$(cat kp/ccache/ecs/*.patch | sha256sum | cut -c1-8)
+          echo "patch_id=$id" >> "$GITHUB_OUTPUT"
+          echo "PATCH_ID=$id" >> "$GITHUB_ENV"
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /opt/rh/gcc-toolset-11/enable
+          # local cache only: no Redis/HTTP backends; GITHUB_* override makes the version ecs-nms-<patches>.<sha>
+          GITHUB_REF=refs/heads/ecs GITHUB_REF_NAME="ecs-nms-$PATCH_ID" GITHUB_SHA="$ECS_REF" \
+            cmake -S src -B build -G Ninja -D CMAKE_BUILD_TYPE=Release -D DEPS=DOWNLOAD \
+              -D ENABLE_TESTING=ON -D ENABLE_DOCUMENTATION=OFF -D ENABLE_IPO=ON \
+              -D REDIS_STORAGE_BACKEND=OFF -D HTTP_STORAGE_BACKEND=OFF \
+              -D CMAKE_EXE_LINKER_FLAGS_INIT=-static-libstdc++
+          cmake --build build
+          DESTDIR="$PWD/install" cmake --install build --strip
+          install -m 755 "$(find install -name ccache -type f)" ccache-x86-64
+          ./ccache-x86-64 --version | head -n1
+          file ccache-x86-64
+
+      - name: Test
+        shell: bash
+        run: |
+          source /opt/rh/gcc-toolset-11/enable
+          cd build && ctest -j"$(nproc)" --output-on-failure
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: ccache-x86-64
+          path: ccache-x86-64
+          if-no-files-found: error
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ECS_REF: ${{ inputs.ecs_ref }}
+      PATCH_ID: ${{ needs.build.outputs.patch_id }}
+    steps:
+      - name: Check tag
+        id: tag
+        run: |
+          tag="ccache-ecs-${ECS_REF:0:8}-$PATCH_ID"
+          # builders pin the sha256, so a published build is never replaced
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::$tag already exists"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Get binary
+        uses: actions/download-artifact@v8
+        with:
+          name: ccache-x86-64
+
+      - name: Attest
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: ccache-x86-64
+
+      - name: Release
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          chmod 755 ccache-x86-64
+          sha256sum ccache-x86-64 | tee ccache-x86-64.sha256
+          printf '%s\n' \
+            "[ccache-ECS](https://github.com/cctv18/ccache-ECS) by cctv18 at [\`${ECS_REF:0:8}\`](https://github.com/cctv18/ccache-ECS/commit/$ECS_REF) with [\`ccache/ecs\`]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/ccache/ecs) applied (\`$PATCH_ID\`), built by [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)." \
+            "" \
+            "x86_64, glibc 2.28+, AlmaLinux 8 with GCC 11, LTO, static libstdc++, no remote storage backends. Test suite passed." \
+            "" \
+            "sha256: \`$(cut -d' ' -f1 ccache-x86-64.sha256)\`" > notes.md
+          gh release create "$TAG" ccache-x86-64 ccache-x86-64.sha256 --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$TAG" --notes-file notes.md
