@@ -1,24 +1,23 @@
 #!/usr/bin/env python3
-"""Put task_struct's ANDROID_KABI slots back in the order the ROM expects.
+"""Reorder task_struct's ANDROID_KABI slots so OnePlus' vendor modules leave scx alone.
 
 ONE copy, called by every builder -- same reasoning as apply_nomount_stack.sh.
 
 WHY THIS EXISTS. ANDROID_KABI_USE() spends one of task_struct's reserved
 padding slots, so which field lands in which slot is part of the ABI even though
-the struct's size never changes. OnePlus' published android14-6.1 source from
-.157 onwards adds dmabuf_info and, with CONFIG_SLIM_SCHED set (which their own
-gki_defconfig sets), lays the slots out as
+the struct's size never changes. On android14-6.1 .157 with CONFIG_SLIM_SCHED:
 
-    2 = sched_prop, 3 = scx, 4 = dmabuf_info
+    published source: 2 = sched_prop,  3 = scx, 4 = dmabuf_info
+    stock kernel:     2 = dmabuf_info, 3 = scx (sched_prop is inside *scx)
+    after this fix:   2 = dmabuf_info, 3 = sched_prop, 4 = scx
 
-while the production kernel their prebuilt vendor modules were compiled against
-uses
+Stock modules use slot 3 as the scx pointer and touch it up to +0x104. Stock's
+sched_ext_entity is 264 bytes or more, ours is 232, so a real pointer there most
+likely corrupts memory: the device does not reach userspace. With this fix slot
+3 holds sched_prop, which this kernel only ever sets to 0, so the modules' NULL
+checks skip that code.
 
-    2 = dmabuf_info, 3 = sched_prop, 4 = scx
-
-A kernel built from the published source therefore has every vendor module
-reading task_struct through the wrong slot -- dmabuf_info where sched_prop
-lives and back again, on every task -- and the device does not reach userspace.
+DO NOT move scx back to slot 3 to "match stock": that would likely bring the bootloop back.
 
 Nothing catches this earlier: the slots are reused padding, so the struct size,
 the exported symbol CRCs and MODVERSIONS all agree. .118 and .141 are unaffected
