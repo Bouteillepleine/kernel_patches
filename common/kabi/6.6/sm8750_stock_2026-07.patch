@@ -1,0 +1,4928 @@
+Subject: sm8750 6.6.118: catch up with the stock kernel (AOSP c4127a25dcf3)
+
+OnePlus' published sm8750 6.6.118 source stops at AOSP 2e6b9c3812c5 (2026-03-30)
+while the stock kernel is c4127a25dcf3 (2026-07-15). This is the source part of
+the commits in between, including the android_vh_mm_get_zone_mark hook that
+oplus_bsp_zram_opt.ko needs in recovery.
+
+Left out: ABI files and symbol lists, and kernel/locking/rtmutex.c, which the
+CVE-2026-43499 backport already covers.
+
+--- a/arch/arm64/configs/gki_defconfig
++++ b/arch/arm64/configs/gki_defconfig
+@@ -113,6 +113,7 @@
+ CONFIG_BLK_CGROUP_IOPRIO=y
+ CONFIG_BLK_INLINE_ENCRYPTION=y
+ CONFIG_BLK_INLINE_ENCRYPTION_FALLBACK=y
++CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX=1024
+ CONFIG_GKI_HACKS_TO_FIX=y
+ # CONFIG_CORE_DUMP_DEFAULT_ELF_HEADERS is not set
+ CONFIG_BINFMT_MISC=y
+--- a/arch/arm64/include/asm/kvm_mmu.h
++++ b/arch/arm64/include/asm/kvm_mmu.h
+@@ -240,9 +240,8 @@
+ 	if (icache_is_aliasing()) {
+ 		/* any kind of VIPT cache */
+ 		icache_inval_all_pou();
+-	} else if (read_sysreg(CurrentEL) != CurrentEL_EL1 ||
+-		   !icache_is_vpipt()) {
+-		/* PIPT or VPIPT at EL2 (see comment in __kvm_tlb_flush_vmid_ipa) */
++	} else {
++		/* PIPT */
+ 		icache_inval_pou((unsigned long)va, (unsigned long)va + size);
+ 	}
+ }
+--- a/arch/arm64/kvm/hyp/include/nvhe/pkvm.h
++++ b/arch/arm64/kvm/hyp/include/nvhe/pkvm.h
+@@ -13,6 +13,9 @@
+ #include <nvhe/gfp.h>
+ #include <nvhe/spinlock.h>
+ 
++/* Sentinel: distinct from NULL and any real pkvm_hyp_vcpu pointer. */
++#define PKVM_PVMFW_ENTERED ((struct pkvm_hyp_vcpu *)-1L)
++
+ /*
+  * Holds the relevant data for maintaining the vcpu state completely at hyp.
+  */
+@@ -56,8 +59,14 @@
+ 	struct hyp_pool pool;
+ 	hyp_spinlock_t pgtable_lock;
+ 
+-	/* Primary vCPU pending entry to the pvmfw */
+-	struct pkvm_hyp_vcpu *pvmfw_entry_vcpu;
++	/*
++	 * Primary vCPU slot, set once at first successful init and
++	 * never cleared after the primary has entered pvmfw. Encodings:
++	 *   NULL                - no primary claimed.
++	 *   real vCPU pointer   - claimed; for pvmfw VMs, not yet entered.
++	 *   PKVM_PVMFW_ENTERED  - claimed and has entered pvmfw (sticky).
++	 */
++	struct pkvm_hyp_vcpu *primary_vcpu;
+ 
+ 	unsigned short refcount;
+ 
+@@ -138,7 +147,7 @@
+ void kvm_reset_pvm_sys_regs(struct kvm_vcpu *vcpu);
+ int kvm_check_pvm_sysreg_table(void);
+ 
+-void pkvm_reset_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu);
++int pkvm_reset_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu);
+ 
+ bool kvm_handle_pvm_hvc64(struct kvm_vcpu *vcpu, u64 *exit_code);
+ bool kvm_hyp_handle_hvc64(struct kvm_vcpu *vcpu, u64 *exit_code);
+--- a/arch/arm64/kvm/hyp/nvhe/hyp-main.c
++++ b/arch/arm64/kvm/hyp/nvhe/hyp-main.c
+@@ -186,14 +186,37 @@
+ 			unsigned long cpu_id = smccc_get_arg1(&hyp_vcpu->vcpu);
+ 			struct pkvm_hyp_vcpu *target_vcpu;
+ 			struct pkvm_hyp_vm *hyp_vm;
++			int prev;
+ 
+ 			hyp_vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+ 			target_vcpu = pkvm_mpidr_to_hyp_vcpu(hyp_vm, cpu_id);
+ 
+-			if (target_vcpu && READ_ONCE(target_vcpu->power_state) == PSCI_0_2_AFFINITY_LEVEL_ON_PENDING)
+-				WRITE_ONCE(target_vcpu->power_state, PSCI_0_2_AFFINITY_LEVEL_OFF);
+-
+-			ret = PSCI_RET_INTERNAL_FAILURE;
++			/*
++			 * pvm_psci_vcpu_on() resolved this MPIDR before
++			 * forwarding and vcpus[] entries are never removed,
++			 * so a NULL here is an EL2-internal invariant
++			 * violation, not host-reachable.
++			 */
++			WARN_ON(!target_vcpu);
++
++			prev = cmpxchg_relaxed(&target_vcpu->power_state,
++					       PSCI_0_2_AFFINITY_LEVEL_ON_PENDING,
++					       PSCI_0_2_AFFINITY_LEVEL_OFF);
++			/*
++			 * Rollback win (prior == ON_PENDING): target never ran.
++			 * Clear reset_state->reset so a future smp_load_acquire
++			 * doesn't pair with this cancelled cycle's release, and
++			 * report INTERNAL_FAILURE. Otherwise the target's reset
++			 * advanced past ON_PENDING (possibly on to OFF via its
++			 * own CPU_OFF), so per PSCI the guest sees SUCCESS.
++			 */
++			if (prev == PSCI_0_2_AFFINITY_LEVEL_ON_PENDING) {
++				WRITE_ONCE(target_vcpu->vcpu.arch.reset_state.reset,
++					   false);
++				ret = PSCI_RET_INTERNAL_FAILURE;
++			} else {
++				ret = PSCI_RET_SUCCESS;
++			}
+ 		}
+ 
+ 		break;
+@@ -916,12 +939,6 @@
+ 		__get_host_hyp_vcpus(__vcpu, hyp_vcpup);			\
+ 	})
+ 
+-static bool is_vcpu_runnable(struct pkvm_hyp_vcpu *hyp_vcpu)
+-{
+-	return (!pkvm_hyp_vcpu_is_protected(hyp_vcpu) ||
+-		hyp_vcpu->power_state == PSCI_0_2_AFFINITY_LEVEL_ON);
+-}
+-
+ static void handle___kvm_vcpu_run(struct kvm_cpu_context *host_ctxt)
+ {
+ 	struct pkvm_hyp_vcpu *hyp_vcpu;
+@@ -941,11 +958,16 @@
+ 		goto out;
+ 
+ 	if (unlikely(hyp_vcpu)) {
+-		if (hyp_vcpu->power_state == PSCI_0_2_AFFINITY_LEVEL_ON_PENDING)
+-			pkvm_reset_vcpu(hyp_vcpu);
+-
+-		if (unlikely(!is_vcpu_runnable(hyp_vcpu)))
++		switch (READ_ONCE(hyp_vcpu->power_state)) {
++		case PSCI_0_2_AFFINITY_LEVEL_ON:
++			break;
++		case PSCI_0_2_AFFINITY_LEVEL_ON_PENDING:
++			if (pkvm_reset_vcpu(hyp_vcpu))
++				goto out;
++			break;
++		default:
+ 			goto out;
++		}
+ 
+ 		flush_hyp_vcpu(hyp_vcpu);
+ 		ret = __kvm_vcpu_run(&hyp_vcpu->vcpu);
+--- a/arch/arm64/kvm/hyp/nvhe/iommu/iommu.c
++++ b/arch/arm64/kvm/hyp/nvhe/iommu/iommu.c
+@@ -498,6 +498,9 @@
+ 	    iova + size < iova || paddr + size < paddr)
+ 		return -E2BIG;
+ 
++	if (!IS_ALIGNED(iova | paddr, pgsize))
++		return -EINVAL;
++
+ 	if (domain_id == KVM_IOMMU_DOMAIN_IDMAP_ID)
+ 		return -EINVAL;
+ 
+@@ -602,6 +605,9 @@
+ 	    iova + size < iova)
+ 		return 0;
+ 
++	if (!IS_ALIGNED(iova, pgsize))
++		return 0;
++
+ 	if (domain_id == KVM_IOMMU_DOMAIN_IDMAP_ID)
+ 		return 0;
+ 
+--- a/arch/arm64/kvm/hyp/nvhe/pkvm.c
++++ b/arch/arm64/kvm/hyp/nvhe/pkvm.c
+@@ -23,7 +23,7 @@
+ #include <nvhe/rwlock.h>
+ #include <nvhe/trap_handler.h>
+ 
+-/* Used by icache_is_vpipt(). */
++/* Used by icache_is_aliasing(). */
+ unsigned long __icache_flags;
+ 
+ /* Used by kvm_get_vttbr(). */
+@@ -521,14 +521,23 @@
+ 	struct vcpu_reset_state *reset_state = &hyp_vcpu->vcpu.arch.reset_state;
+ 	struct pkvm_hyp_vm *hyp_vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+ 
++	if (!pkvm_hyp_vcpu_is_protected(hyp_vcpu)) {
++		/*
++		 * The host is responsible for managing the vcpu state.
++		 * Treat it as always on as far as hyp is concerned.
++		 */
++		hyp_vcpu->power_state = PSCI_0_2_AFFINITY_LEVEL_ON;
++		return 0;
++	}
++
+ 	if (hyp_vcpu->vcpu.arch.mp_state.mp_state == KVM_MP_STATE_STOPPED) {
+ 		reset_state->reset = false;
+ 		hyp_vcpu->power_state = PSCI_0_2_AFFINITY_LEVEL_OFF;
+ 	} else if (pkvm_hyp_vm_has_pvmfw(hyp_vm)) {
+-		if (hyp_vm->pvmfw_entry_vcpu)
++		if (READ_ONCE(hyp_vm->primary_vcpu))
+ 			return -EINVAL;
+ 
+-		hyp_vm->pvmfw_entry_vcpu = hyp_vcpu;
++		WRITE_ONCE(hyp_vm->primary_vcpu, hyp_vcpu);
+ 		reset_state->reset = true;
+ 		hyp_vcpu->power_state = PSCI_0_2_AFFINITY_LEVEL_ON_PENDING;
+ 	} else {
+@@ -699,7 +708,6 @@
+ 
+ 	hyp_vcpu->vcpu.arch.hw_mmu = &hyp_vm->kvm.arch.mmu;
+ 	hyp_vcpu->vcpu.arch.cflags = READ_ONCE(host_vcpu->arch.cflags);
+-	hyp_vcpu->vcpu.arch.mp_state.mp_state = mp_state;
+ 	hyp_vcpu->vcpu.arch.debug_ptr = &host_vcpu->arch.vcpu_debug_state;
+ 	hyp_vcpu->vcpu.arch.hyp_reqs->type = KVM_HYP_LAST_REQ;
+ 
+@@ -719,8 +727,16 @@
+ 	pkvm_vcpu_init_traps(hyp_vcpu);
+ 	kvm_reset_pvm_sys_regs(&hyp_vcpu->vcpu);
+ done:
+-	if (ret)
++	if (ret) {
++		/*
++		 * Only runs pre-publish; the slot can only hold NULL or this
++		 * vCPU. Caller holds vm_table_lock so this serialises against
++		 * other init paths on the same VM.
++		 */
++		if (READ_ONCE(hyp_vm->primary_vcpu) == hyp_vcpu)
++			WRITE_ONCE(hyp_vm->primary_vcpu, NULL);
+ 		unpin_host_vcpu(hyp_vcpu);
++	}
+ 	return ret;
+ }
+ 
+@@ -1068,18 +1084,46 @@
+ }
+ 
+ /*
+- * This function sets the registers on the vcpu to their architecturally defined
+- * reset values.
++ * Gate entry to the vCPU; on the first entry after OFF -> ON_PENDING,
++ * reset its registers to architectural values.
++ *
++ * Returns 0 if the vCPU is runnable on return, or -ECANCELED if a
++ * concurrent rollback or unpublished reset_state cancelled this entry.
+  *
+- * Note: Can only be called by the vcpu on itself, after it has been turned on.
++ * Caller must be the vCPU itself.
+  */
+-void pkvm_reset_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu)
++int pkvm_reset_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu)
+ {
+ 	struct kvm_vcpu *vcpu = &hyp_vcpu->vcpu;
+ 	struct vcpu_reset_state *reset_state = &vcpu->arch.reset_state;
+ 	struct pkvm_hyp_vm *hyp_vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
++	int prev;
++
++	/*
++	 * Pair with smp_store_release in pvm_psci_vcpu_on() (or the
++	 * plain write under vcpus_lock in pkvm_vcpu_init_psci() for
++	 * first-run). False: source not yet published, bail.
++	 */
++	if (!smp_load_acquire(&reset_state->reset))
++		return -ECANCELED;
+ 
+-	WARN_ON(!reset_state->reset);
++	/*
++	 * Commit ON_PENDING -> ON before any side effect: a concurrent
++	 * rollback may race and advance power_state to OFF. Relaxed:
++	 * atomic transition + observe prior is the contract; reset_state
++	 * publication is the release/acquire pair above.
++	 */
++	prev = cmpxchg_relaxed(&hyp_vcpu->power_state,
++			       PSCI_0_2_AFFINITY_LEVEL_ON_PENDING,
++			       PSCI_0_2_AFFINITY_LEVEL_ON);
++	if (prev != PSCI_0_2_AFFINITY_LEVEL_ON_PENDING) {
++		/*
++		 * Only a concurrent rollback (ON_PENDING -> OFF) can race us
++		 * here.
++		 */
++		WARN_ON(prev != PSCI_0_2_AFFINITY_LEVEL_OFF);
++		return -ECANCELED;
++	}
+ 
+ 	pkvm_vcpu_init_ptrauth(hyp_vcpu);
+ 	kvm_reset_vcpu_core(vcpu);
+@@ -1087,7 +1131,7 @@
+ 
+ 	/* Must be done after reseting sys registers. */
+ 	kvm_reset_vcpu_psci(vcpu, reset_state);
+-	if (hyp_vm->pvmfw_entry_vcpu == hyp_vcpu) {
++	if (READ_ONCE(hyp_vm->primary_vcpu) == hyp_vcpu) {
+ 		struct kvm_vcpu *host_vcpu = hyp_vcpu->host_vcpu;
+ 		u64 entry = hyp_vm->kvm.arch.pkvm.pvmfw_load_addr;
+ 		int i;
+@@ -1104,7 +1148,13 @@
+ 
+ 		/* PC: IPA of pvmfw base */
+ 		*vcpu_pc(&hyp_vcpu->vcpu) = entry;
+-		hyp_vm->pvmfw_entry_vcpu = NULL;
++
++		/*
++		 * Single-writer (this vCPU, post cmpxchg ON_PENDING -> ON).
++		 * WRITE_ONCE pairs with READ_ONCE under vcpus_lock in
++		 * pkvm_vcpu_init_psci() / pkvm_reset_vcpu().
++		 */
++		WRITE_ONCE(hyp_vm->primary_vcpu, PKVM_PVMFW_ENTERED);
+ 
+ 		/* Auto enroll MMIO guard */
+ 		set_bit(KVM_ARCH_FLAG_MMIO_GUARD, &hyp_vm->kvm.arch.flags);
+@@ -1117,9 +1167,7 @@
+ 
+ 	hyp_vcpu->exit_code = 0;
+ 
+-	WARN_ON(hyp_vcpu->power_state != PSCI_0_2_AFFINITY_LEVEL_ON_PENDING);
+-	WRITE_ONCE(vcpu->arch.mp_state.mp_state, KVM_MP_STATE_RUNNABLE);
+-	WRITE_ONCE(hyp_vcpu->power_state, PSCI_0_2_AFFINITY_LEVEL_ON);
++	return 0;
+ }
+ 
+ struct kvm_hyp_req *pkvm_hyp_req_reserve(struct pkvm_hyp_vcpu *hyp_vcpu, u8 type)
+@@ -1196,11 +1244,14 @@
+ 
+ 	/*
+ 	 * Make sure the requested vcpu is not on to begin with.
+-	 * Atomic to avoid race between vcpus trying to power on the same vcpu.
++	 * Atomic to avoid race between vcpus powering on the same vcpu.
++	 * Relaxed: atomic transition + observe prior is the contract;
++	 * publication of the reset_state writes below is the
++	 * smp_store_release on reset_state->reset.
+ 	 */
+-	power_state = cmpxchg(&target->power_state,
+-			      PSCI_0_2_AFFINITY_LEVEL_OFF,
+-			      PSCI_0_2_AFFINITY_LEVEL_ON_PENDING);
++	power_state = cmpxchg_relaxed(&target->power_state,
++				      PSCI_0_2_AFFINITY_LEVEL_OFF,
++				      PSCI_0_2_AFFINITY_LEVEL_ON_PENDING);
+ 	switch (power_state) {
+ 	case PSCI_0_2_AFFINITY_LEVEL_ON_PENDING:
+ 		ret = PSCI_RET_ON_PENDING;
+@@ -1220,7 +1271,8 @@
+ 	reset_state->r0 = smccc_get_arg3(&hyp_vcpu->vcpu);
+ 	/* Propagate caller endianness */
+ 	reset_state->be = kvm_vcpu_is_be(&hyp_vcpu->vcpu);
+-	reset_state->reset = true;
++	/* Pair with smp_load_acquire in pkvm_reset_vcpu(). */
++	smp_store_release(&reset_state->reset, true);
+ 
+ 	/*
+ 	 * Return to the host, which should make the KVM_REQ_VCPU_RESET request
+@@ -1309,12 +1361,13 @@
+  */
+ static bool pvm_psci_vcpu_off(struct pkvm_hyp_vcpu *hyp_vcpu)
+ {
+-	struct kvm_vcpu *vcpu = &hyp_vcpu->vcpu;
+-
+-	WARN_ON(vcpu->arch.mp_state.mp_state == KVM_MP_STATE_STOPPED);
+-	WARN_ON(hyp_vcpu->power_state != PSCI_0_2_AFFINITY_LEVEL_ON);
++	/*
++	 * No concurrent writer: this vCPU is running guest code (so
++	 * power_state == ON), and the other CPUs' cmpxchg sites gate
++	 * on OFF (CPU_ON) or ON_PENDING (rollback).
++	 */
++	WARN_ON(READ_ONCE(hyp_vcpu->power_state) != PSCI_0_2_AFFINITY_LEVEL_ON);
+ 
+-	WRITE_ONCE(vcpu->arch.mp_state.mp_state, KVM_MP_STATE_STOPPED);
+ 	WRITE_ONCE(hyp_vcpu->power_state, PSCI_0_2_AFFINITY_LEVEL_OFF);
+ 
+ 	/* Return to the host so that it can finish powering off the vcpu. */
+--- a/arch/arm64/kvm/hyp/nvhe/tlb.c
++++ b/arch/arm64/kvm/hyp/nvhe/tlb.c
+@@ -171,28 +171,6 @@
+ 	dsb(ish);
+ 	isb();
+ 
+-	/*
+-	 * If the host is running at EL1 and we have a VPIPT I-cache,
+-	 * then we must perform I-cache maintenance at EL2 in order for
+-	 * it to have an effect on the guest. Since the guest cannot hit
+-	 * I-cache lines allocated with a different VMID, we don't need
+-	 * to worry about junk out of guest reset (we nuke the I-cache on
+-	 * VMID rollover), but we do need to be careful when remapping
+-	 * executable pages for the same guest. This can happen when KSM
+-	 * takes a CoW fault on an executable page, copies the page into
+-	 * a page that was previously mapped in the guest and then needs
+-	 * to invalidate the guest view of the I-cache for that page
+-	 * from EL1. To solve this, we invalidate the entire I-cache when
+-	 * unmapping a page from a guest if we have a VPIPT I-cache but
+-	 * the host is running at EL1. As above, we could do better if
+-	 * we had the VA.
+-	 *
+-	 * The moral of this story is: if you have a VPIPT I-cache, then
+-	 * you should be running with VHE enabled.
+-	 */
+-	if (icache_is_vpipt())
+-		icache_inval_all_pou();
+-
+ 	exit_vmid_context(&cxt);
+ }
+ 
+@@ -223,28 +201,6 @@
+ 	dsb(nsh);
+ 	isb();
+ 
+-	/*
+-	 * If the host is running at EL1 and we have a VPIPT I-cache,
+-	 * then we must perform I-cache maintenance at EL2 in order for
+-	 * it to have an effect on the guest. Since the guest cannot hit
+-	 * I-cache lines allocated with a different VMID, we don't need
+-	 * to worry about junk out of guest reset (we nuke the I-cache on
+-	 * VMID rollover), but we do need to be careful when remapping
+-	 * executable pages for the same guest. This can happen when KSM
+-	 * takes a CoW fault on an executable page, copies the page into
+-	 * a page that was previously mapped in the guest and then needs
+-	 * to invalidate the guest view of the I-cache for that page
+-	 * from EL1. To solve this, we invalidate the entire I-cache when
+-	 * unmapping a page from a guest if we have a VPIPT I-cache but
+-	 * the host is running at EL1. As above, we could do better if
+-	 * we had the VA.
+-	 *
+-	 * The moral of this story is: if you have a VPIPT I-cache, then
+-	 * you should be running with VHE enabled.
+-	 */
+-	if (icache_is_vpipt())
+-		icache_inval_all_pou();
+-
+ 	exit_vmid_context(&cxt);
+ }
+ 
+@@ -271,10 +227,6 @@
+ 	dsb(ish);
+ 	isb();
+ 
+-	/* See the comment in __kvm_tlb_flush_vmid_ipa() */
+-	if (icache_is_vpipt())
+-		icache_inval_all_pou();
+-
+ 	exit_vmid_context(&cxt);
+ }
+ 
+@@ -312,18 +264,5 @@
+ 	/* Same remark as in enter_vmid_context() */
+ 	dsb(ish);
+ 	__tlbi(alle1is);
+-
+-	/*
+-	 * VIPT and PIPT caches are not affected by VMID, so no maintenance
+-	 * is necessary across a VMID rollover.
+-	 *
+-	 * VPIPT caches constrain lookup and maintenance to the active VMID,
+-	 * so we need to invalidate lines with a stale VMID to avoid an ABA
+-	 * race after multiple rollovers.
+-	 *
+-	 */
+-	if (icache_is_vpipt())
+-		asm volatile("ic ialluis");
+-
+ 	dsb(ish);
+ }
+--- a/arch/arm64/kvm/hyp/nvhe/trace.c
++++ b/arch/arm64/kvm/hyp/nvhe/trace.c
+@@ -272,12 +272,22 @@
+ 	atomic_set_release(&cpu_buffer->status, HYP_RB_READY);
+ }
+ 
++static int load_page(void *page)
++{
++	return hyp_pin_shared_mem(page, page + PAGE_SIZE);
++}
++
++static void unload_page(void *page)
++{
++	hyp_unpin_shared_mem(page, page + PAGE_SIZE);
++}
++
+ static int rb_page_init(struct hyp_buffer_page *bpage, unsigned long hva)
+ {
+ 	void *hyp_va = (void *)kern_hyp_va(hva);
+ 	int ret;
+ 
+-	ret = hyp_pin_shared_mem(hyp_va, hyp_va + PAGE_SIZE);
++	ret = load_page(hyp_va);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -325,8 +335,7 @@
+ 
+ 	rb_cpu_disable_writing(cpu_buffer);
+ 
+-	hyp_unpin_shared_mem((void *)cpu_buffer->meta,
+-			     (void *)(cpu_buffer->meta) + PAGE_SIZE);
++	unload_page(cpu_buffer->meta);
+ 
+ 	for (i = 0; i < cpu_buffer->nr_pages; i++) {
+ 		struct hyp_buffer_page *bpage = &cpu_buffer->bpages[i];
+@@ -334,8 +343,7 @@
+ 		if (!bpage->page)
+ 			continue;
+ 
+-		hyp_unpin_shared_mem((void *)bpage->page,
+-				     (void *)bpage->page + PAGE_SIZE);
++		unload_page(bpage->page);
+ 	}
+ 
+ 	hyp_free(cpu_buffer->bpages);
+@@ -358,7 +366,7 @@
+ 
+ static int rb_cpu_init(struct rb_page_desc *pdesc, struct hyp_rb_per_cpu *cpu_buffer)
+ {
+-	struct hyp_buffer_page *bpage;
++	struct hyp_buffer_page *bpages, *bpage;
+ 	int i, ret;
+ 
+ 	/* At least 1 reader page and one head */
+@@ -368,27 +376,24 @@
+ 	if (rb_cpu_loaded(cpu_buffer))
+ 		return -EBUSY;
+ 
+-	bpage = hyp_alloc(sizeof(*bpage) * pdesc->nr_page_va);
+-	if (!bpage)
++	memset(cpu_buffer, 0, sizeof(*cpu_buffer));
++
++	bpage = bpages = hyp_alloc(sizeof(*bpages) * pdesc->nr_page_va);
++	if (!bpages)
+ 		return hyp_alloc_errno();
+-	cpu_buffer->bpages = bpage;
+ 
+ 	cpu_buffer->meta = (struct ring_buffer_meta *)kern_hyp_va(pdesc->meta_va);
+-	ret = hyp_pin_shared_mem((void *)cpu_buffer->meta,
+-				 ((void *)cpu_buffer->meta) + PAGE_SIZE);
+-	if (ret) {
+-		hyp_free(cpu_buffer->bpages);
+-		return ret;
+-	}
++	ret = load_page(cpu_buffer->meta);
++	if (ret)
++		goto err_free_bpages;
+ 
+ 	memset(cpu_buffer->meta, 0, sizeof(*cpu_buffer->meta));
+ 	cpu_buffer->meta->meta_page_size = PAGE_SIZE;
+-	cpu_buffer->meta->nr_data_pages = cpu_buffer->nr_pages;
+ 
+ 	/* The reader page is not part of the ring initially */
+ 	ret = rb_page_init(bpage, pdesc->page_va[0]);
+ 	if (ret)
+-		goto err;
++		goto err_unload_meta;
+ 
+ 	cpu_buffer->nr_pages = 1;
+ 
+@@ -397,9 +402,10 @@
+ 	cpu_buffer->head_page = bpage + 1;
+ 
+ 	for (i = 1; i < pdesc->nr_page_va; i++) {
+-		ret = rb_page_init(++bpage, pdesc->page_va[i]);
++		bpage = &bpages[i];
++		ret = rb_page_init(bpage, pdesc->page_va[i]);
+ 		if (ret)
+-			goto err;
++			break;
+ 
+ 		bpage->list.next = &(bpage + 1)->list;
+ 		bpage->list.prev = &(bpage - 1)->list;
+@@ -408,6 +414,15 @@
+ 		cpu_buffer->nr_pages = i + 1;
+ 	}
+ 
++	if (ret) {
++		while (i--)
++			unload_page(bpages[i].page);
++
++		goto err_unload_meta;
++	}
++
++	cpu_buffer->meta->nr_data_pages = cpu_buffer->nr_pages;
++
+ 	/* Close the ring */
+ 	bpage->list.next = &cpu_buffer->tail_page->list;
+ 	cpu_buffer->tail_page->list.prev = &bpage->list;
+@@ -416,10 +431,14 @@
+ 	rb_set_flag(bpage, HYP_RB_PAGE_HEAD);
+ 
+ 	cpu_buffer->last_overrun = 0;
++	cpu_buffer->bpages = bpages;
+ 
+ 	return 0;
+-err:
+-	rb_cpu_teardown(cpu_buffer);
++
++err_unload_meta:
++	unload_page(cpu_buffer->meta);
++err_free_bpages:
++	hyp_free(bpages);
+ 
+ 	return ret;
+ }
+@@ -491,7 +510,7 @@
+ 		unsigned int cpu;
+ 
+ 		ret = -EINVAL;
+-		if (!rb_cpu_fits_desc(pdesc, desc_hva + desc_size))
++		if (!rb_cpu_fits_desc(pdesc, (unsigned long)desc + desc_size))
+ 			break;
+ 
+ 		cpu = pdesc->cpu;
+--- a/arch/arm64/kvm/hyp/vhe/tlb.c
++++ b/arch/arm64/kvm/hyp/vhe/tlb.c
+@@ -206,18 +206,5 @@
+ {
+ 	dsb(ishst);
+ 	__tlbi(alle1is);
+-
+-	/*
+-	 * VIPT and PIPT caches are not affected by VMID, so no maintenance
+-	 * is necessary across a VMID rollover.
+-	 *
+-	 * VPIPT caches constrain lookup and maintenance to the active VMID,
+-	 * so we need to invalidate lines with a stale VMID to avoid an ABA
+-	 * race after multiple rollovers.
+-	 *
+-	 */
+-	if (icache_is_vpipt())
+-		asm volatile("ic ialluis");
+-
+ 	dsb(ish);
+ }
+--- a/arch/arm64/kvm/mmu.c
++++ b/arch/arm64/kvm/mmu.c
+@@ -1686,7 +1686,7 @@
+ {
+ 	unsigned int flags = FOLL_HWPOISON | FOLL_LONGTERM | FOLL_WRITE;
+ 	struct kvm_hyp_memcache *hyp_memcache = &vcpu->arch.stage2_mc;
+-	unsigned long page_size = PAGE_SIZE;
++	long page_size = PAGE_SIZE;
+ 	struct mm_struct *mm = current->mm;
+ 	struct kvm_pinned_page *ppage;
+ 	struct kvm *kvm = vcpu->kvm;
+@@ -1751,6 +1751,12 @@
+ 	 */
+ 	read_unlock(&kvm->mmu_lock);
+ 
++	/* Stage-1 mapping missing. Retry the fault. */
++	if (page_size < 0) {
++		ret = page_size == -EAGAIN ? 0 : page_size;
++		goto unpin;
++	}
++
+ 	page = pfn_to_page(pfn);
+ 
+ 	ret = account_locked_vm(mm, page_size >> PAGE_SHIFT, true);
+--- a/arch/x86/kernel/fpu/init.c
++++ b/arch/x86/kernel/fpu/init.c
+@@ -173,6 +173,10 @@
+ 	CHECK_MEMBER_AT_END_OF(struct thread_struct, fpu);
+ 	CHECK_MEMBER_AT_END_OF(struct task_struct, thread);
+ 
++	if (arch_task_struct_size > sizeof(struct task_struct)) {
++		pr_warn("WARNING: Extra space requested by android_arch_task_struct_size overwritten by %s\n",
++			__func__);
++	}
+ 	arch_task_struct_size = task_size;
+ }
+ 
+--- a/block/blk-mq.c
++++ b/block/blk-mq.c
+@@ -24,6 +24,9 @@
+ #include <linux/sched/sysctl.h>
+ #include <linux/sched/topology.h>
+ #include <linux/sched/signal.h>
++#ifndef __GENKSYMS__
++#include <linux/suspend.h>
++#endif
+ #include <linux/delay.h>
+ #include <linux/crash_dump.h>
+ #include <linux/prefetch.h>
+@@ -3580,6 +3583,7 @@
+ {
+ 	struct blk_mq_hw_ctx *hctx = hlist_entry_safe(node,
+ 			struct blk_mq_hw_ctx, cpuhp_online);
++	int ret = 0;
+ 
+ 	if (!cpumask_test_cpu(cpu, hctx->cpumask) ||
+ 	    !blk_mq_last_cpu_in_hctx(cpu, hctx))
+@@ -3601,12 +3605,24 @@
+ 	 * frozen and there are no requests.
+ 	 */
+ 	if (percpu_ref_tryget(&hctx->queue->q_usage_counter)) {
+-		while (blk_mq_hctx_has_requests(hctx))
++		while (blk_mq_hctx_has_requests(hctx)) {
++			/*
++			 * The wakeup capable IRQ handler of block device is
++			 * not called during suspend. Skip the loop by checking
++			 * pm_wakeup_pending to prevent the deadlock and improve
++			 * suspend latency.
++			 */
++			if (pm_wakeup_pending()) {
++				clear_bit(BLK_MQ_S_INACTIVE, &hctx->state);
++				ret = -EBUSY;
++				break;
++			}
+ 			msleep(5);
++		}
+ 		percpu_ref_put(&hctx->queue->q_usage_counter);
+ 	}
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int blk_mq_hctx_notify_online(unsigned int cpu, struct hlist_node *node)
+--- a/drivers/android/vendor_hooks.c
++++ b/drivers/android/vendor_hooks.c
+@@ -84,12 +84,14 @@
+ #include <trace/hooks/typec.h>
+ #include <trace/events/android_vendor_lmk.h>
+ #include <trace/hooks/swapfile.h>
++#include <trace/hooks/rcu.h>
+ 
+ /*
+  * Export tracepoints that act as a bare tracehook (ie: have no trace event
+  * associated with them) to allow external modules to probe them.
+  */
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_put_super);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_percpu_rwsem_init);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_tcp_sendmsg);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_tcp_recvmsg);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_udp_sendmsg);
+@@ -419,8 +421,11 @@
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_configfs_uevent_work);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_compaction_exit);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_compaction_try_to_compact_exit);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_compact_bypass);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_direct_reclaim_enter);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_direct_reclaim_exit);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_direct_reclaim_start);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_direct_reclaim_end);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_kcompactd_cpu_online);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_may_oom_exit);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_vmscan_kswapd_wake);
+@@ -493,10 +498,18 @@
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lock_folio_drop_mmap_start);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lock_folio_drop_mmap_end);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_filemap_update_page);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_fuse_request_send_ext);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_fuse_request_end_ext);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_fuse_request_fetch);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_sync_rcu_wait_start);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_sync_rcu_wait_end);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rcu_boost_start);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rcu_boost_end);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lruvec_add_folio);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lruvec_del_folio);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_add_lazyfree_bypass);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_do_async_mmap_readahead);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_do_sync_mmap_readahead);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_free_page);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_page_cache_ra_unbounded);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_force_page_cache_ra);
+@@ -547,8 +560,12 @@
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_proactive_compact_stop);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rebalance_anon_lru_bypass);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_debug_show_areas);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_alloc_bypass);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_release_bypass);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_alloc_end);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_alloc_contig_range_not_isolated);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_warn_alloc_tune_ratelimit);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_readahead_add_folio);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_warn_alloc_show_mem_bypass);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_use_vm_swappiness);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_fsnotify_open);
+@@ -561,6 +578,8 @@
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_do_madvise_bypass);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_free_pages_prepare_bypass);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_free_pages_ok_bypass);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_free_page_bypass);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_free_folio_bypass);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_free_unref_page_list_bypass);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_free_pages_prepare_init);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_free_one_page_flag_check);
+@@ -578,6 +597,9 @@
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_handle_trylock_failed_folio);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_try_alloc_pages);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_dmabuf_page_pool_free_bypass);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_folio_skip_activate);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_folio_trylock_clear_bypass);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_filemap_adjust_folio_flags);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_do_read_fault);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_filemap_read);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_filemap_map_pages);
+@@ -669,6 +691,7 @@
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_proactive_compact_wmark_high);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_trigger_vendor_lmk_kill);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_filemap_map_pages_range);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_adjust_swap_info_flags);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_alloc_swap_folio_gfp);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_replace_anon_vma_name);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_get_swap_pages_bypass);
+@@ -680,6 +703,7 @@
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_calculate_totalreserve_pages);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_check_set_ioprio);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_oom_evaluate_task_bypass);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_get_zone_mark);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_filemap_pages);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lru_gen_add_folio_skip);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lru_gen_del_folio_skip);
+@@ -690,6 +714,8 @@
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_evict_folios_bypass);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_folio_add_lru);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_folio_add_lru_folio_activate);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_folio_end_writeback);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_folio_start_writeback);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_filemap_fault_pre_folio_locked);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_filemap_folio_mapped);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_folio_remove_rmap_ptes);
+@@ -710,12 +736,32 @@
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_pcp_alloc_factor_adjust);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_fas_gpu_qos_update_tracer);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_loop_skip_queue_work);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_folio_add_file_rmap);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_folio_remove_rmap);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_gup_longterm_locked);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_bio_add_page_merge_bypass);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_swap_bio_charge);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_resched_curr_lazy);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_restore_curr_resched);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_clear_curr_lazy);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_alloc_lat_start);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_cma_alloc_lat_end);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_dma_heap_buffer_alloc_lat_start);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_dma_heap_buffer_alloc_lat_end);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lock_delay_schedule);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lock_task_fork);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lock_task_exit);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_read_swap_cache_async_timeout);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_folios_put_direct_free);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_folios_put_refs_direct_free_extent);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_free_pages_and_swap_cache);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_customize_longterm_pinnable);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_do_madvise_bypass);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_migrate_one_page);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_remove_migration_pte_bypass);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_split_huge_page_bypass);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mm_try_split_folio_bypass);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mmc_blk_reset);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mmc_attach_sd);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_sdhci_get_cd);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mmc_gpio_cd_irqt);
+--- a/drivers/dma-buf/dma-buf.c
++++ b/drivers/dma-buf/dma-buf.c
+@@ -511,72 +511,95 @@
+ 	return dmabuf_info;
+ }
+ 
+-static struct task_dma_buf_info *dup_dma_buf_info(struct task_dma_buf_info *from)
++#define COUNT_DMABUF_FDS(files, file_lookup_func) ({ \
++	size_t count = 0; \
++	unsigned int max_fds = files_fdtable(files)->max_fds; \
++	for (unsigned int n = 0; n < max_fds; ++n) { \
++		struct file *file = file_lookup_func(files, n); \
++		if (file && is_dma_buf_file(file)) \
++			++count; \
++	} \
++	count; \
++})
++
++static struct task_dma_buf_info *compute_dmabuf_info(struct task_struct *task)
+ {
+-	struct task_dma_buf_info *to;
+-	struct task_dma_buf_record *from_rec, *to_rec;
+-	unsigned int count;
+-	int retries = 0;
+-
+-	/* Allocate now before locked section below. */
+-	to = alloc_task_dma_buf_info();
+-	if (!to)
++	struct task_dma_buf_info *dmabuf_info;
++	size_t count_fd = 0, count_vma = 0;
++	size_t count;
++
++	dmabuf_info = alloc_task_dma_buf_info();
++	if (!dmabuf_info)
+ 		return NULL;
+ 
+-	/* Read required count racily, before obtaining dmabuf_info->lock */
+-	count = READ_ONCE(from->dmabuf_count);
+-	if (!task_dmabuf_records_preload(count))
+-		goto err_list_copy;
++	/*
++	 * RCU not actually needed here because task isn't fully formed yet and nobody else can
++	 * access these structures, however lockdep will complain if we don't hold the lock.
++	 */
++	rcu_read_lock();
++	if (task->files)
++		count_fd = COUNT_DMABUF_FDS(task->files, files_lookup_fd_rcu);
+ 
+-retry:
+-	spin_lock(&from->lock);
+-	if (from->dmabuf_count > count) {
+-		/* We don't have enough reserved records, allocate more */
+-		count = from->dmabuf_count;
++	if (task->mm) {
++		struct vm_area_struct *vma;
+ 
+-		spin_unlock(&from->lock);
+-		task_dmabuf_records_preload_end();
+-		if (!task_dmabuf_records_preload(count))
+-			goto err_list_copy;
++		VMA_ITERATOR(vmi, task->mm, 0);
+ 
+-		/* Limit the number of retries to avoid live-lock */
+-		if (retries++ > 5) {
+-			task_dmabuf_records_preload_end();
+-			goto err_list_copy;
++		for_each_vma(vmi, vma)
++			if (vma->vm_file && is_dma_buf_file(vma->vm_file))
++				++count_vma;
++	}
++	rcu_read_unlock();
++
++	/* count can't change underneath us. See comment above. */
++	count = count_fd + count_vma;
++	if (count > 0) {
++		unsigned int max_fds;
++
++		if (!task_dmabuf_records_preload(count)) {
++			kfree(dmabuf_info);
++			return NULL;
+ 		}
+ 
+-		goto retry;
+-	}
++		rcu_read_lock();
++		if (count_fd) {
++			max_fds = files_fdtable(task->files)->max_fds;
++			for (unsigned int n = 0; count_fd && n < max_fds; ++n) {
++				struct file *file = files_lookup_fd_rcu(task->files, n);
++
++				if (file && is_dma_buf_file(file)) {
++					__dma_buf_account_task(file->private_data, dmabuf_info,
++							       false);
++					--count_fd;
++				}
++			}
++		}
+ 
+-	/* All required records are reserved */
+-	list_for_each_entry(from_rec, &from->dmabufs, node) {
+-		to_rec = alloc_task_dmabuf_record();
+-		WARN_ON(!to_rec);
+-		to_rec->dmabuf = from_rec->dmabuf;
+-		to_rec->refcnt = from_rec->refcnt;
+-		list_add(&to_rec->node, &to->dmabufs);
+-		atomic64_inc(&to_rec->dmabuf->nr_task_refs);
+-	}
+-	to->dmabuf_count = from->dmabuf_count;
+-	to->rss = from->rss;
+-	to->rss_hwm = to->rss;
+-	spin_unlock(&from->lock);
++		if (count_vma) {
++			struct vm_area_struct *vma;
+ 
+-	trim_task_dmabuf_records_locked();
+-	task_dmabuf_records_preload_end();
++			VMA_ITERATOR(vmi, task->mm, 0);
+ 
+-	return to;
++			for_each_vma(vmi, vma) {
++				if (vma->vm_file && is_dma_buf_file(vma->vm_file)) {
++					__dma_buf_account_task(vma->vm_file->private_data,
++							       dmabuf_info, false);
++					if (--count_vma == 0)
++						break;
++				}
++			}
++		}
++		rcu_read_unlock();
+ 
+-err_list_copy:
+-	trim_task_dmabuf_records();
+-	kfree(to);
++		task_dmabuf_records_preload_end();
++	}
+ 
+-	return NULL;
++	return dmabuf_info;
+ }
+ 
+ int copy_dmabuf_info(u64 clone_flags, struct task_struct *task)
+ {
+-	struct task_dma_buf_info *parent_dmabuf_info = current->dmabuf_info;
++	struct task_dma_buf_info *parent_dmabuf_info;
+ 	struct task_dma_buf_info *child_dmabuf_info;
+ 	bool share_vm = clone_flags & CLONE_VM;
+ 	bool share_fs = clone_flags & CLONE_FILES;
+@@ -603,57 +626,66 @@
+ 		return 0;
+ 	}
+ 
+-	/*
+-	 * Partial sharing is not supported.
+-	 * Children of such tasks are also not supported.
+-	 */
+-	if (share_vm != share_fs || !parent_dmabuf_info) {
++	task_lock(current);
++	parent_dmabuf_info = current->dmabuf_info;
++	if (parent_dmabuf_info)
++		get_dmabuf_info(parent_dmabuf_info);
++	task_unlock(current);
++
++	/* Children of tasks with no accounting info are not supported. */
++	if (!parent_dmabuf_info) {
+ 		task->dmabuf_info = NULL;
+ 		return 0;
+ 	}
+ 
++	/* Partial sharing is not supported. */
++	if (share_vm != share_fs) {
++		task->dmabuf_info = NULL;
++		put_dmabuf_info(parent_dmabuf_info);
++		return 0;
++	}
++
+ 	/*
+ 	 * Full sharing: Both MM and FD references to dmabufs are shared with
+ 	 * the parent, so they can both share the same dmabuf_info.
+ 	 */
+ 	if (share_vm && share_fs) {
+-		refcount_inc(&parent_dmabuf_info->refcnt);
++		/* task takes the parent_dmabuf_info with the elevated refcount. */
+ 		task->dmabuf_info = parent_dmabuf_info;
+-
+-		if (task->mm) {
+-			refcount_inc(&task->dmabuf_info->refcnt);
+-			task->mm->dmabuf_info = task->dmabuf_info;
+-		}
+-
+-		if (task->files) {
+-			refcount_inc(&task->dmabuf_info->refcnt);
+-			task->files->dmabuf_info = task->dmabuf_info;
+-		}
+ 		return 0;
+ 	}
+ 
+ 	/*
+-	 * No sharing: Both MM and FD references to dmabufs are duplicated in the child. We
+-	 * duplicate the dmabuf accounting info into the child as well here.
++	 * No sharing: Both MM and FD references to dmabufs were already duplicated in the child by
++	 * copy_files and copy_mm. The parent's dmabuf_info has not been synchronized with the child
++	 * since that occurred, and VM_DONTCOPY can also prevent a parent's VMAs from propagating to
++	 * the child. Construct the dmabuf accounting info for the child here based on what actually
++	 * made it into the child's files_struct and mm_struct.
+ 	 */
+-	child_dmabuf_info = dup_dma_buf_info(parent_dmabuf_info);
++	put_dmabuf_info(parent_dmabuf_info);
++	child_dmabuf_info = compute_dmabuf_info(task);
+ 	if (!child_dmabuf_info)
+ 		return -ENOMEM;
+ 
+ 	task->dmabuf_info = child_dmabuf_info;
+ 
+ 	if (task->mm) {
+-		refcount_inc(&child_dmabuf_info->refcnt);
++		get_dmabuf_info(child_dmabuf_info);
+ 		task->mm->dmabuf_info = child_dmabuf_info;
+ 	}
+ 	if (task->files) {
+-		refcount_inc(&child_dmabuf_info->refcnt);
++		get_dmabuf_info(child_dmabuf_info);
+ 		task->files->dmabuf_info = child_dmabuf_info;
+ 	}
+ 
+ 	return 0;
+ }
+ 
++void get_dmabuf_info(struct task_dma_buf_info *dmabuf_info)
++{
++	refcount_inc(&dmabuf_info->refcnt);
++}
++
+ void put_dmabuf_info(struct task_dma_buf_info *dmabuf_info)
+ {
+ 	if (!dmabuf_info)
+@@ -674,16 +706,6 @@
+ 	kfree(dmabuf_info);
+ }
+ 
+-#define COUNT_DMABUF_FDS(file_lookup_func) ({ \
+-	size_t count = 0; \
+-	for (unsigned int n = 0; n < files_fdtable(current->files)->max_fds; ++n) { \
+-		struct file *file = file_lookup_func(current->files, n); \
+-		if (file && is_dma_buf_file(file)) \
+-			++count; \
+-	} \
+-	count; \
+-})
+-
+ /*
+  * begin_new_exec is the starting point for the execution of a new program. It involves unsharing
+  * files_struct (possibly creating a new one), and installs a new mm_struct. Since this modifies the
+@@ -695,7 +717,7 @@
+ int dma_buf_begin_new_exec(struct files_struct *old_files)
+ {
+ 	struct task_dma_buf_info *new_dmabuf_info;
+-	struct task_dma_buf_info *old_dmabuf_info = current->dmabuf_info;
++	struct task_dma_buf_info *old_dmabuf_info;
+ 	struct files_struct *my_files = current->files;
+ 
+ 	if (!static_key_enabled(&dmabuf_accounting_key))
+@@ -712,7 +734,7 @@
+ 
+ 		/* Attempt to count dmabuf FDs locklessly before allocating */
+ 		rcu_read_lock();
+-		num_dmabuf_fds = COUNT_DMABUF_FDS(files_lookup_fd_rcu);
++		num_dmabuf_fds = COUNT_DMABUF_FDS(current->files, files_lookup_fd_rcu);
+ 		rcu_read_unlock();
+ retry:
+ 		if (!task_dmabuf_records_preload(num_dmabuf_fds))
+@@ -721,7 +743,7 @@
+ 		spin_lock(&my_files->file_lock);
+ 
+ 		/* First make sure we have enough preallocated records */
+-		num_dmabuf_fds_check = COUNT_DMABUF_FDS(files_lookup_fd_locked);
++		num_dmabuf_fds_check = COUNT_DMABUF_FDS(current->files, files_lookup_fd_locked);
+ 
+ 		if (num_dmabuf_fds_check > num_dmabuf_fds) {
+ 			spin_unlock(&my_files->file_lock);
+@@ -745,9 +767,11 @@
+ 				continue;
+ 
+ 			err = __dma_buf_account_task(file->private_data, new_dmabuf_info, false);
+-			if (err)
++			if (err) {
+ 				pr_err("dmabuf accounting failed during begin_new_exec, err %d\n",
+ 				       err);
++				continue;
++			}
+ 
+ 			/*
+ 			 * No put_files_struct in this case, so buffers don't get closed and
+@@ -765,7 +789,7 @@
+ 			put_dmabuf_info(my_files->dmabuf_info);
+ 
+ 		/* Finally swap over to the new dmabuf info */
+-		refcount_inc(&new_dmabuf_info->refcnt);
++		get_dmabuf_info(new_dmabuf_info);
+ 		my_files->dmabuf_info = new_dmabuf_info;
+ 		spin_unlock(&my_files->file_lock);
+ 
+@@ -773,7 +797,10 @@
+ 		task_dmabuf_records_preload_end();
+ 	}
+ 
++	task_lock(current);
++	old_dmabuf_info = current->dmabuf_info;
+ 	current->dmabuf_info = new_dmabuf_info; // refcount from alloc_task_dma_buf_info
++	task_unlock(current);
+ 	put_dmabuf_info(old_dmabuf_info);
+ 
+ 	return 0;
+--- a/drivers/dma-buf/dma-heap.c
++++ b/drivers/dma-buf/dma-heap.c
+@@ -83,6 +83,7 @@
+ 				      u64 heap_flags)
+ {
+ 	struct dma_buf *dma_buf;
++	u64 stime = 0;
+ 
+ 	if (fd_flags & ~DMA_HEAP_VALID_FD_FLAGS)
+ 		return ERR_PTR(-EINVAL);
+@@ -99,8 +100,10 @@
+ 
+ 	trace_android_vh_dma_heap_buffer_alloc_start(heap->name, len,
+ 			fd_flags, heap_flags);
++	trace_android_vh_dma_heap_buffer_alloc_lat_start(&stime);
+ 	dma_buf = heap->ops->allocate(heap, len, fd_flags, heap_flags);
+ 	trace_android_vh_dma_heap_buffer_alloc_end(heap->name, len);
++	trace_android_vh_dma_heap_buffer_alloc_lat_end(stime, len, dma_buf);
+ 
+ 	return dma_buf;
+ }
+--- a/drivers/hid/bpf/hid_bpf_dispatch.c
++++ b/drivers/hid/bpf/hid_bpf_dispatch.c
+@@ -47,7 +47,7 @@
+ 
+ u8 *
+ dispatch_hid_bpf_device_event(struct hid_device *hdev, enum hid_report_type type, u8 *data,
+-			      u32 *size, int interrupt)
++			      size_t *buf_size, u32 *size, int interrupt)
+ {
+ 	struct hid_bpf_ctx_kern ctx_kern = {
+ 		.ctx = {
+@@ -81,6 +81,7 @@
+ 		*size = ret;
+ 	}
+ 
++	*buf_size = ctx_kern.ctx.allocated_size;
+ 	return ctx_kern.data;
+ }
+ EXPORT_SYMBOL_GPL(dispatch_hid_bpf_device_event);
+--- a/drivers/hid/hid-core.c
++++ b/drivers/hid/hid-core.c
+@@ -1978,24 +1978,39 @@
+ }
+ EXPORT_SYMBOL_GPL(__hid_request);
+ 
+-int hid_report_raw_event(struct hid_device *hid, enum hid_report_type type, u8 *data, u32 size,
+-			 int interrupt)
++int __hid_report_raw_event(struct hid_device *hid, enum hid_report_type type, u8 *data,
++			   size_t bufsize, u32 size, int interrupt)
+ {
+ 	struct hid_report_enum *report_enum = hid->report_enum + type;
+ 	struct hid_report *report;
+ 	struct hid_driver *hdrv;
+ 	int max_buffer_size = HID_MAX_BUFFER_SIZE;
+ 	u32 rsize, csize = size;
++	size_t bsize = bufsize;
+ 	u8 *cdata = data;
+ 	int ret = 0;
+ 
++	if (report_enum->numbered && (size < 1 || bufsize < 1)) {
++		hid_warn_ratelimited(hid,
++				     "Event data for numbered report is too short (%d vs %zu)\n",
++				     size, bufsize);
++		return -EINVAL;
++	}
++
+ 	report = hid_get_report(report_enum, data);
+ 	if (!report)
+-		goto out;
++		return 0;
++
++	if (unlikely(bsize < csize)) {
++		hid_warn_ratelimited(hid, "Event data for report %d is incorrect (%d vs %zu)\n",
++				     report->id, csize, bsize);
++		return -EINVAL;
++	}
+ 
+ 	if (report_enum->numbered) {
+ 		cdata++;
+ 		csize--;
++		bsize--;
+ 	}
+ 
+ 	rsize = hid_compute_report_size(report);
+@@ -2008,9 +2023,15 @@
+ 	else if (rsize > max_buffer_size)
+ 		rsize = max_buffer_size;
+ 
++	if (bsize < rsize) {
++		hid_warn_ratelimited(hid, "Event data for report %d was too short (%d vs %zu)\n",
++				     report->id, rsize, bsize);
++		return -EINVAL;
++	}
++
+ 	if (csize < rsize) {
+ 		dbg_hid("report %d is too short, (%d < %d)\n", report->id,
+-				csize, rsize);
++			csize, rsize);
+ 		memset(cdata + csize, 0, rsize - csize);
+ 	}
+ 
+@@ -2019,7 +2040,7 @@
+ 	if (hid->claimed & HID_CLAIMED_HIDRAW) {
+ 		ret = hidraw_report_event(hid, data, size);
+ 		if (ret)
+-			goto out;
++			return ret;
+ 	}
+ 
+ 	if (hid->claimed != HID_CLAIMED_HIDRAW && report->maxfield) {
+@@ -2031,9 +2052,16 @@
+ 
+ 	if (hid->claimed & HID_CLAIMED_INPUT)
+ 		hidinput_report_event(hid, report);
+-out:
++
+ 	return ret;
+ }
++EXPORT_SYMBOL_GPL(__hid_report_raw_event);
++
++int hid_report_raw_event(struct hid_device *hid, enum hid_report_type type, u8 *data, u32 size,
++			 int interrupt)
++{
++	return __hid_report_raw_event(hid, type, data, size, size, interrupt);
++}
+ EXPORT_SYMBOL_GPL(hid_report_raw_event);
+ 
+ /**
+@@ -2047,12 +2075,13 @@
+  *
+  * This is data entry for lower layers.
+  */
+-int hid_input_report(struct hid_device *hid, enum hid_report_type type, u8 *data, u32 size,
+-		     int interrupt)
++int hid_input_report(struct hid_device *hid, enum hid_report_type type, u8 *data,
++		     u32 size, int interrupt)
+ {
+ 	struct hid_report_enum *report_enum;
+ 	struct hid_driver *hdrv;
+ 	struct hid_report *report;
++	size_t bufsize = size;
+ 	int ret = 0;
+ 
+ 	if (!hid)
+@@ -2068,7 +2097,7 @@
+ 	report_enum = hid->report_enum + type;
+ 	hdrv = hid->driver;
+ 
+-	data = dispatch_hid_bpf_device_event(hid, type, data, &size, interrupt);
++	data = dispatch_hid_bpf_device_event(hid, type, data, &bufsize, &size, interrupt);
+ 	if (IS_ERR(data)) {
+ 		ret = PTR_ERR(data);
+ 		goto unlock;
+@@ -2097,7 +2126,7 @@
+ 			goto unlock;
+ 	}
+ 
+-	ret = hid_report_raw_event(hid, type, data, size, interrupt);
++	ret = __hid_report_raw_event(hid, type, data, bufsize, size, interrupt);
+ 
+ unlock:
+ 	up(&hid->driver_input_lock);
+--- a/drivers/hid/hid-gfrm.c
++++ b/drivers/hid/hid-gfrm.c
+@@ -65,16 +65,16 @@
+ 	 */
+ 	switch (data[1]) {
+ 	case GFRM100_SEARCH_KEY_DOWN:
+-		ret = hid_report_raw_event(hdev, HID_INPUT_REPORT, search_key_dn,
+-					   sizeof(search_key_dn), 1);
++		ret = __hid_report_raw_event(hdev, HID_INPUT_REPORT, search_key_dn,
++					     sizeof(search_key_dn), sizeof(search_key_dn), 1);
+ 		break;
+ 
+ 	case GFRM100_SEARCH_KEY_AUDIO_DATA:
+ 		break;
+ 
+ 	case GFRM100_SEARCH_KEY_UP:
+-		ret = hid_report_raw_event(hdev, HID_INPUT_REPORT, search_key_up,
+-					   sizeof(search_key_up), 1);
++		ret = __hid_report_raw_event(hdev, HID_INPUT_REPORT, search_key_up,
++					     sizeof(search_key_up), sizeof(search_key_up), 1);
+ 		break;
+ 
+ 	default:
+--- a/drivers/hid/hid-logitech-dj.c
++++ b/drivers/hid/hid-logitech-dj.c
+@@ -1746,7 +1746,8 @@
+ static int logi_dj_probe(struct hid_device *hdev,
+ 			 const struct hid_device_id *id)
+ {
+-	struct hid_report_enum *rep_enum;
++	struct hid_report_enum *input_report_enum;
++	struct hid_report_enum *output_report_enum;
+ 	struct hid_report *rep;
+ 	struct dj_receiver_dev *djrcv_dev;
+ 	struct usb_interface *intf;
+@@ -1790,10 +1791,20 @@
+ 		}
+ 	}
+ 
+-	rep_enum = &hdev->report_enum[HID_INPUT_REPORT];
++	output_report_enum = &hdev->report_enum[HID_OUTPUT_REPORT];
++	rep = output_report_enum->report_id_hash[REPORT_ID_DJ_SHORT];
++
++	if (rep && (rep->maxfield < 1 ||
++		    rep->field[0]->report_count != DJREPORT_SHORT_LENGTH - 1)) {
++		hid_err(hdev, "Expected size of DJ short report is %d, but got %d",
++			DJREPORT_SHORT_LENGTH - 1, rep->field[0]->report_count);
++		return -EINVAL;
++	}
++
++	input_report_enum = &hdev->report_enum[HID_INPUT_REPORT];
+ 
+ 	/* no input reports, bail out */
+-	if (list_empty(&rep_enum->report_list))
++	if (list_empty(&input_report_enum->report_list))
+ 		return -ENODEV;
+ 
+ 	/*
+@@ -1801,7 +1812,7 @@
+ 	 * Note: we should theoretically check for HID++ and DJ
+ 	 * collections, but this will do.
+ 	 */
+-	list_for_each_entry(rep, &rep_enum->report_list, list) {
++	list_for_each_entry(rep, &input_report_enum->report_list, list) {
+ 		if (rep->application == 0xff000001)
+ 			has_hidpp = true;
+ 	}
+@@ -1814,7 +1825,7 @@
+ 		return -ENODEV;
+ 
+ 	/* get the current application attached to the node */
+-	rep = list_first_entry(&rep_enum->report_list, struct hid_report, list);
++	rep = list_first_entry(&input_report_enum->report_list, struct hid_report, list);
+ 	djrcv_dev = dj_get_receiver_dev(hdev, id->driver_data,
+ 					rep->application, has_hidpp);
+ 	if (!djrcv_dev) {
+@@ -1822,7 +1833,7 @@
+ 		return -ENOMEM;
+ 	}
+ 
+-	if (!rep_enum->numbered)
++	if (!input_report_enum->numbered)
+ 		djrcv_dev->unnumbered_application = rep->application;
+ 
+ 	/* Starts the usb device and connects to upper interfaces hiddev and
+--- a/drivers/hid/hid-logitech-hidpp.c
++++ b/drivers/hid/hid-logitech-hidpp.c
+@@ -3686,8 +3686,8 @@
+ 	consumer_report[0] = 0x03;
+ 	memcpy(&consumer_report[1], &data[3], 4);
+ 	/* We are called from atomic context */
+-	hid_report_raw_event(hidpp->hid_dev, HID_INPUT_REPORT,
+-			     consumer_report, 5, 1);
++	__hid_report_raw_event(hidpp->hid_dev, HID_INPUT_REPORT,
++			       consumer_report, sizeof(consumer_report), 5, 1);
+ 
+ 	return 1;
+ }
+--- a/drivers/hid/hid-multitouch.c
++++ b/drivers/hid/hid-multitouch.c
+@@ -471,8 +471,8 @@
+ 		dev_warn(&hdev->dev, "failed to fetch feature %d\n",
+ 			 report->id);
+ 	} else {
+-		ret = hid_report_raw_event(hdev, HID_FEATURE_REPORT, buf,
+-					   size, 0);
++		ret = __hid_report_raw_event(hdev, HID_FEATURE_REPORT, buf,
++					     size, size, 0);
+ 		if (ret)
+ 			dev_warn(&hdev->dev, "failed to report feature\n");
+ 	}
+--- a/drivers/hid/hid-primax.c
++++ b/drivers/hid/hid-primax.c
+@@ -44,7 +44,7 @@
+ 			data[0] |= (1 << (data[idx] - 0xE0));
+ 			data[idx] = 0;
+ 		}
+-		hid_report_raw_event(hid, HID_INPUT_REPORT, data, size, 0);
++		__hid_report_raw_event(hid, HID_INPUT_REPORT, data, size, size, 0);
+ 		return 1;
+ 
+ 	default:	/* unknown report */
+--- a/drivers/hid/hid-vivaldi-common.c
++++ b/drivers/hid/hid-vivaldi-common.c
+@@ -84,8 +84,8 @@
+ 		report_len--;
+ 	}
+ 
+-	ret = hid_report_raw_event(hdev, HID_FEATURE_REPORT, report_data,
+-				   report_len, 0);
++	ret = __hid_report_raw_event(hdev, HID_FEATURE_REPORT, report_data,
++				     report_len, report_len, 0);
+ 	if (ret) {
+ 		dev_warn(&hdev->dev, "failed to report feature %d\n",
+ 			 field->report->id);
+--- a/drivers/hid/wacom_sys.c
++++ b/drivers/hid/wacom_sys.c
+@@ -74,7 +74,7 @@
+ 		int err;
+ 
+ 		size = kfifo_out(fifo, buf, sizeof(buf));
+-		err = hid_report_raw_event(hdev, HID_INPUT_REPORT, buf, size, false);
++		err = __hid_report_raw_event(hdev, HID_INPUT_REPORT, buf, size, size, false);
+ 		if (err) {
+ 			hid_warn(hdev, "%s: unable to flush event due to error %d\n",
+ 				 __func__, err);
+@@ -318,8 +318,8 @@
+ 			ret = wacom_get_report(hdev, HID_FEATURE_REPORT,
+ 					       data, n, WAC_CMD_RETRIES);
+ 			if (ret == n && features->type == HID_GENERIC) {
+-				ret = hid_report_raw_event(hdev,
+-					HID_FEATURE_REPORT, data, n, 0);
++				ret = __hid_report_raw_event(hdev,
++					HID_FEATURE_REPORT, data, n, n, 0);
+ 			} else if (ret == 2 && features->type != HID_GENERIC) {
+ 				features->touch_max = data[1];
+ 			} else {
+@@ -341,6 +341,7 @@
+ 
+ 		hid_data->inputmode = field->report->id;
+ 		hid_data->inputmode_index = usage->usage_index;
++		hid_data->inputmode_field_index = field->index;
+ 		break;
+ 
+ 	case HID_UP_DIGITIZER:
+@@ -379,8 +380,8 @@
+ 		ret = wacom_get_report(hdev, HID_FEATURE_REPORT,
+ 					data, n, WAC_CMD_RETRIES);
+ 		if (ret == n) {
+-			ret = hid_report_raw_event(hdev, HID_FEATURE_REPORT,
+-						   data, n, 0);
++			ret = __hid_report_raw_event(hdev, HID_FEATURE_REPORT,
++						     data, n, n, 0);
+ 		} else {
+ 			hid_warn(hdev, "%s: could not retrieve sensor offsets\n",
+ 				 __func__);
+@@ -556,9 +557,14 @@
+ 
+ 	re = &(hdev->report_enum[HID_FEATURE_REPORT]);
+ 	r = re->report_id_hash[hid_data->inputmode];
+-	if (r) {
+-		r->field[0]->value[hid_data->inputmode_index] = 2;
+-		hid_hw_request(hdev, r, HID_REQ_SET_REPORT);
++	if (r && hid_data->inputmode_field_index >= 0 &&
++	    hid_data->inputmode_field_index < r->maxfield) {
++		struct hid_field *field = r->field[hid_data->inputmode_field_index];
++
++		if (field && hid_data->inputmode_index < field->report_count) {
++			field->value[hid_data->inputmode_index] = 2;
++			hid_hw_request(hdev, r, HID_REQ_SET_REPORT);
++		}
+ 	}
+ 	return 0;
+ }
+@@ -2810,6 +2816,7 @@
+ 		return error;
+ 
+ 	wacom_wac->hid_data.inputmode = -1;
++	wacom_wac->hid_data.inputmode_field_index = -1;
+ 	wacom_wac->mode_report = -1;
+ 
+ 	if (hid_is_usb(hdev)) {
+--- a/drivers/hid/wacom_wac.h
++++ b/drivers/hid/wacom_wac.h
+@@ -297,6 +297,7 @@
+ struct hid_data {
+ 	__s16 inputmode;	/* InputMode HID feature, -1 if non-existent */
+ 	__s16 inputmode_index;	/* InputMode HID feature index in the report */
++	__s16 inputmode_field_index; /* InputMode HID feature field index in the report */
+ 	bool sense_state;
+ 	bool inrange_state;
+ 	bool invert_state;
+--- a/drivers/mmc/core/block.c
++++ b/drivers/mmc/core/block.c
+@@ -1043,8 +1043,10 @@
+ 	 * in that case.
+ 	 */
+ 	main_md->part_curr = err ? MMC_BLK_PART_INVALID : main_md->part_type;
+-	if (err)
++	if (err) {
++		trace_android_vh_mmc_blk_reset(host, err);
+ 		return err;
++	}
+ 	/* Ensure we switch back to the correct partition */
+ 	if (mmc_blk_part_switch(host->card, md->part_type))
+ 		/*
+--- a/drivers/mmc/core/sd.c
++++ b/drivers/mmc/core/sd.c
+@@ -20,6 +20,7 @@
+ #include <linux/mmc/card.h>
+ #include <linux/mmc/mmc.h>
+ #include <linux/mmc/sd.h>
++#include <trace/hooks/mmc.h>
+ 
+ #include "core.h"
+ #include "card.h"
+@@ -1910,6 +1911,7 @@
+ 
+ 	pr_err("%s: error %d whilst initialising SD card\n",
+ 		mmc_hostname(host), err);
++	trace_android_vh_mmc_attach_sd(host, err);
+ 
+ 	return err;
+ }
+--- a/drivers/mmc/core/slot-gpio.c
++++ b/drivers/mmc/core/slot-gpio.c
+@@ -13,7 +13,7 @@
+ #include <linux/mmc/slot-gpio.h>
+ #include <linux/module.h>
+ #include <linux/slab.h>
+-
++#include <trace/hooks/mmc.h>
+ #include "slot-gpio.h"
+ 
+ struct mmc_gpio {
+@@ -31,6 +31,7 @@
+ 	/* Schedule a card detection after a debounce timeout */
+ 	struct mmc_host *host = dev_id;
+ 	struct mmc_gpio *ctx = host->slot.handler_priv;
++	trace_android_vh_mmc_gpio_cd_irqt(host);
+ 
+ 	host->trigger_card_event = true;
+ 	mmc_detect_change(host, msecs_to_jiffies(ctx->cd_debounce_delay_ms));
+--- a/drivers/mmc/host/sdhci.c
++++ b/drivers/mmc/host/sdhci.c
+@@ -31,6 +31,7 @@
+ #include <linux/mmc/card.h>
+ #include <linux/mmc/sdio.h>
+ #include <linux/mmc/slot-gpio.h>
++#include <trace/hooks/mmc.h>
+ 
+ #include "sdhci.h"
+ 
+@@ -2489,6 +2490,7 @@
+ 	/* If polling, assume that the card is always present. */
+ 	if (host->quirks & SDHCI_QUIRK_BROKEN_CARD_DETECTION)
+ 		return 1;
++	trace_android_vh_sdhci_get_cd(host);
+ 
+ 	/* Host native card detect */
+ 	return !!(sdhci_readl(host, SDHCI_PRESENT_STATE) & SDHCI_CARD_PRESENT);
+--- a/drivers/staging/greybus/hid.c
++++ b/drivers/staging/greybus/hid.c
+@@ -199,9 +199,9 @@
+ 	/*
+ 	 * hid->driver_lock is held as we are in probe function,
+ 	 * we just need to setup the input fields, so using
+-	 * hid_report_raw_event is safe.
++	 * __hid_report_raw_event is safe.
+ 	 */
+-	hid_report_raw_event(ghid->hid, report->type, ghid->inbuf, size, 1);
++	__hid_report_raw_event(ghid->hid, report->type, ghid->inbuf, ghid->bufsize, size, 1);
+ }
+ 
+ static void gb_hid_init_reports(struct gb_hid *ghid)
+--- a/drivers/ufs/core/ufs-mcq.c
++++ b/drivers/ufs/core/ufs-mcq.c
+@@ -302,15 +302,16 @@
+ 	spin_unlock_irqrestore(&hwq->cq_lock, flags);
+ }
+ 
+-unsigned long ufshcd_mcq_poll_cqe_lock(struct ufs_hba *hba,
+-				       struct ufs_hw_queue *hwq)
++unsigned long ufshcd_mcq_poll_n_cqe_lock(struct ufs_hba *hba,
++					 struct ufs_hw_queue *hwq,
++					 unsigned int max_compl)
+ {
+ 	unsigned long completed_reqs = 0;
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&hwq->cq_lock, flags);
+ 	ufshcd_mcq_update_cq_tail_slot(hwq);
+-	while (!ufshcd_mcq_is_cq_empty(hwq)) {
++	while (!ufshcd_mcq_is_cq_empty(hwq) && completed_reqs < max_compl) {
+ 		ufshcd_mcq_process_cqe(hba, hwq);
+ 		ufshcd_mcq_inc_cq_head_slot(hwq);
+ 		completed_reqs++;
+@@ -322,6 +323,13 @@
+ 
+ 	return completed_reqs;
+ }
++EXPORT_SYMBOL_GPL(ufshcd_mcq_poll_n_cqe_lock);
++
++unsigned long ufshcd_mcq_poll_cqe_lock(struct ufs_hba *hba,
++				       struct ufs_hw_queue *hwq)
++{
++	return ufshcd_mcq_poll_n_cqe_lock(hba, hwq, hwq->max_entries);
++}
+ EXPORT_SYMBOL_GPL(ufshcd_mcq_poll_cqe_lock);
+ 
+ void ufshcd_mcq_make_queues_operational(struct ufs_hba *hba)
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -4275,14 +4275,6 @@
+ 	spin_unlock_irqrestore(hba->host->host_lock, flags);
+ 	mutex_unlock(&hba->uic_cmd_mutex);
+ 
+-	/*
+-	 * If the h8 exit fails during the runtime resume process, it becomes
+-	 * stuck and cannot be recovered through the error handler.  To fix
+-	 * this, use link recovery instead of the error handler.
+-	 */
+-	if (ret && hba->pm_op_in_progress)
+-		ret = ufshcd_link_recovery(hba);
+-
+ 	return ret;
+ }
+ 
+@@ -9971,7 +9963,15 @@
+ 		} else {
+ 			dev_err(hba->dev, "%s: hibern8 exit failed %d\n",
+ 					__func__, ret);
+-			goto vendor_suspend;
++			/*
++			 * If the h8 exit fails during the runtime resume
++			 * process, it becomes stuck and cannot be recovered
++			 * through the error handler. To fix this, use link
++			 * recovery instead of the error handler.
++			 */
++			ret = ufshcd_link_recovery(hba);
++			if (ret)
++				goto vendor_suspend;
+ 		}
+ 	} else if (ufshcd_is_link_off(hba)) {
+ 		/*
+--- a/drivers/usb/gadget/function/android_f_accessory.c
++++ b/drivers/usb/gadget/function/android_f_accessory.c
+@@ -505,7 +505,7 @@
+ 		return;
+ 	}
+ 
+-	hid_report_raw_event(hid->hid, HID_INPUT_REPORT, req->buf, length, 1);
++	__hid_report_raw_event(hid->hid, HID_INPUT_REPORT, req->buf, length, length, 1);
+ }
+ 
+ static int acc_hid_parse(struct hid_device *hid)
+--- a/fs/eventpoll.c
++++ b/fs/eventpoll.c
+@@ -227,6 +227,9 @@
+ 	 */
+ 	refcount_t refcount;
+ 
++	/* used to defer freeing past ep_get_upwards_depth_proc() RCU walk */
++	struct rcu_head rcu;
++
+ #ifdef CONFIG_NET_RX_BUSY_POLL
+ 	/* used to track busy poll napi_id */
+ 	unsigned int napi_id;
+@@ -710,40 +713,52 @@
+ 	mutex_destroy(&ep->mtx);
+ 	free_uid(ep->user);
+ 	wakeup_source_unregister(ep->ws);
+-	kfree(ep);
++	/* ep_get_upwards_depth_proc() may still hold epi->ep under RCU */
++	kfree_rcu(ep, rcu);
+ }
+ 
+ /*
+- * Removes a "struct epitem" from the eventpoll RB tree and deallocates
+- * all the associated resources. Must be called with "mtx" held.
+- * If the dying flag is set, do the removal only if force is true.
+- * This prevents ep_clear_and_put() from dropping all the ep references
+- * while running concurrently with eventpoll_release_file().
+- * Returns true if the eventpoll can be disposed.
++ * The ffd.file pointer may be in the process of being torn down due to
++ * being closed, but we may not have finished eventpoll_release() yet.
++ *
++ * Normally, even with the atomic_long_inc_not_zero, the file may have
++ * been free'd and then gotten re-allocated to something else (since
++ * files are not RCU-delayed, they are SLAB_TYPESAFE_BY_RCU).
++ *
++ * But for epoll, users hold the ep->mtx mutex, and as such any file in
++ * the process of being free'd will block in eventpoll_release_file()
++ * and thus the underlying file allocation will not be free'd, and the
++ * file re-use cannot happen.
++ *
++ * For the same reason we can avoid a rcu_read_lock() around the
++ * operation - 'ffd.file' cannot go away even if the refcount has
++ * reached zero (but we must still not call out to ->poll() functions
++ * etc).
+  */
+-static bool __ep_remove(struct eventpoll *ep, struct epitem *epi, bool force)
++static struct file *epi_fget(const struct epitem *epi)
+ {
+-	struct file *file = epi->ffd.file;
+-	struct epitems_head *to_free;
+-	struct hlist_head *head;
++	struct file *file;
+ 
+-	lockdep_assert_irqs_enabled();
++	file = epi->ffd.file;
++	if (!atomic_long_inc_not_zero(&file->f_count))
++		file = NULL;
++	return file;
++}
+ 
+-	/*
+-	 * Removes poll wait queue hooks.
+-	 */
+-	ep_unregister_pollwait(ep, epi);
++/*
++ * Called with &file->f_lock held,
++ * returns with it released
++ */
++static void ep_remove_file(struct eventpoll *ep, struct epitem *epi,
++			     struct file *file)
++{
++	struct epitems_head *to_free = NULL;
++	struct hlist_head *head = file->f_ep;
+ 
+-	/* Remove the current item from the list of epoll hooks */
+-	spin_lock(&file->f_lock);
+-	if (epi->dying && !force) {
+-		spin_unlock(&file->f_lock);
+-		return false;
+-	}
++	lockdep_assert_held(&ep->mtx);
++	lockdep_assert_held(&file->f_lock);
+ 
+-	to_free = NULL;
+-	head = file->f_ep;
+-	if (head->first == &epi->fllink && !epi->fllink.next) {
++	if (hlist_is_singular_node(&epi->fllink, head)) {
+ 		/* See eventpoll_release() for details. */
+ 		WRITE_ONCE(file->f_ep, NULL);
+ 		if (!is_file_epoll(file)) {
+@@ -756,6 +771,11 @@
+ 	hlist_del_rcu(&epi->fllink);
+ 	spin_unlock(&file->f_lock);
+ 	free_ephead(to_free);
++}
++
++static bool ep_remove_epi(struct eventpoll *ep, struct epitem *epi)
++{
++	lockdep_assert_held(&ep->mtx);
+ 
+ 	rb_erase_cached(&epi->rbn, &ep->rbr);
+ 
+@@ -781,9 +801,31 @@
+ /*
+  * ep_remove variant for callers owing an additional reference to the ep
+  */
+-static void ep_remove_safe(struct eventpoll *ep, struct epitem *epi)
++static void ep_remove(struct eventpoll *ep, struct epitem *epi)
+ {
+-	if (__ep_remove(ep, epi, false))
++	struct file *file __free(fput) = NULL;
++
++	lockdep_assert_irqs_enabled();
++	lockdep_assert_held(&ep->mtx);
++
++	ep_unregister_pollwait(ep, epi);
++
++	/* cheap sync with eventpoll_release_file() */
++	if (unlikely(READ_ONCE(epi->dying)))
++		return;
++
++	/*
++	 * If we manage to grab a reference it means we're not in
++	 * eventpoll_release_file() and aren't going to be.
++	 */
++	file = epi_fget(epi);
++	if (!file)
++		return;
++
++	spin_lock(&file->f_lock);
++	ep_remove_file(ep, epi, file);
++
++	if (ep_remove_epi(ep, epi))
+ 		WARN_ON_ONCE(ep_refcount_dec_and_test(ep));
+ }
+ 
+@@ -810,7 +852,7 @@
+ 
+ 	/*
+ 	 * Walks through the whole tree and try to free each "struct epitem".
+-	 * Note that ep_remove_safe() will not remove the epitem in case of a
++	 * Note that ep_remove() will not remove the epitem in case of a
+ 	 * racing eventpoll_release_file(); the latter will do the removal.
+ 	 * At this point we are sure no poll callbacks will be lingering around.
+ 	 * Since we still own a reference to the eventpoll struct, the loop can't
+@@ -819,7 +861,7 @@
+ 	for (rbp = rb_first_cached(&ep->rbr); rbp; rbp = next) {
+ 		next = rb_next(rbp);
+ 		epi = rb_entry(rbp, struct epitem, rbn);
+-		ep_remove_safe(ep, epi);
++		ep_remove(ep, epi);
+ 		cond_resched();
+ 	}
+ 
+@@ -879,34 +921,6 @@
+ }
+ 
+ /*
+- * The ffd.file pointer may be in the process of being torn down due to
+- * being closed, but we may not have finished eventpoll_release() yet.
+- *
+- * Normally, even with the atomic_long_inc_not_zero, the file may have
+- * been free'd and then gotten re-allocated to something else (since
+- * files are not RCU-delayed, they are SLAB_TYPESAFE_BY_RCU).
+- *
+- * But for epoll, users hold the ep->mtx mutex, and as such any file in
+- * the process of being free'd will block in eventpoll_release_file()
+- * and thus the underlying file allocation will not be free'd, and the
+- * file re-use cannot happen.
+- *
+- * For the same reason we can avoid a rcu_read_lock() around the
+- * operation - 'ffd.file' cannot go away even if the refcount has
+- * reached zero (but we must still not call out to ->poll() functions
+- * etc).
+- */
+-static struct file *epi_fget(const struct epitem *epi)
+-{
+-	struct file *file;
+-
+-	file = epi->ffd.file;
+-	if (!atomic_long_inc_not_zero(&file->f_count))
+-		file = NULL;
+-	return file;
+-}
+-
+-/*
+  * Differs from ep_eventpoll_poll() in that internal callers already have
+  * the ep->mtx so we need to start from depth=1, such that mutex_lock_nested()
+  * is correctly annotated.
+@@ -992,7 +1006,7 @@
+ 	spin_lock(&file->f_lock);
+ 	if (file->f_ep && file->f_ep->first) {
+ 		epi = hlist_entry(file->f_ep->first, struct epitem, fllink);
+-		epi->dying = true;
++		WRITE_ONCE(epi->dying, true);
+ 		spin_unlock(&file->f_lock);
+ 
+ 		/*
+@@ -1001,7 +1015,13 @@
+ 		 */
+ 		ep = epi->ep;
+ 		mutex_lock(&ep->mtx);
+-		dispose = __ep_remove(ep, epi, true);
++
++		ep_unregister_pollwait(ep, epi);
++
++		spin_lock(&file->f_lock);
++		ep_remove_file(ep, epi, file);
++		dispose = ep_remove_epi(ep, epi);
++
+ 		mutex_unlock(&ep->mtx);
+ 
+ 		if (dispose && ep_refcount_dec_and_test(ep))
+@@ -1488,21 +1508,21 @@
+ 		mutex_unlock(&tep->mtx);
+ 
+ 	/*
+-	 * ep_remove_safe() calls in the later error paths can't lead to
++	 * ep_remove() calls in the later error paths can't lead to
+ 	 * ep_free() as the ep file itself still holds an ep reference.
+ 	 */
+ 	ep_get(ep);
+ 
+ 	/* now check if we've created too many backpaths */
+ 	if (unlikely(full_check && reverse_path_check())) {
+-		ep_remove_safe(ep, epi);
++		ep_remove(ep, epi);
+ 		return -EINVAL;
+ 	}
+ 
+ 	if (epi->event.events & EPOLLWAKEUP) {
+ 		error = ep_create_wakeup_source(epi);
+ 		if (error) {
+-			ep_remove_safe(ep, epi);
++			ep_remove(ep, epi);
+ 			return error;
+ 		}
+ 	}
+@@ -1526,7 +1546,7 @@
+ 	 * high memory pressure.
+ 	 */
+ 	if (unlikely(!epq.epi)) {
+-		ep_remove_safe(ep, epi);
++		ep_remove(ep, epi);
+ 		return -ENOMEM;
+ 	}
+ 
+@@ -2217,7 +2237,7 @@
+ 			 * The eventpoll itself is still alive: the refcount
+ 			 * can't go to zero here.
+ 			 */
+-			ep_remove_safe(ep, epi);
++			ep_remove(ep, epi);
+ 			error = 0;
+ 		} else {
+ 			error = -ENOENT;
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1322,7 +1322,8 @@
+ 	 * dma_buf_begin_new_exec) for the new mm_struct.
+ 	 */
+ 	if (IS_ENABLED(CONFIG_DMA_SHARED_BUFFER)) {
+-		refcount_inc(&current->dmabuf_info->refcnt);
++		if (current->dmabuf_info)
++			get_dmabuf_info(current->dmabuf_info);
+ 		me->mm->dmabuf_info = current->dmabuf_info;
+ 	}
+ 
+--- a/fs/f2fs/gc.c
++++ b/fs/f2fs/gc.c
+@@ -784,7 +784,7 @@
+ {
+ 	struct dirty_seglist_info *dirty_i = DIRTY_I(sbi);
+ 	struct sit_info *sm = SIT_I(sbi);
+-	struct victim_sel_policy p;
++	struct victim_sel_policy p = {0};
+ 	unsigned int secno, last_victim;
+ 	unsigned int last_segment;
+ 	unsigned int nsearched;
+@@ -1225,8 +1225,8 @@
+ static int ra_data_block(struct inode *inode, pgoff_t index)
+ {
+ 	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
+-	struct address_space *mapping = f2fs_is_cow_file(inode) ?
+-				F2FS_I(inode)->atomic_inode->i_mapping : inode->i_mapping;
++	struct address_space *mapping = inode->i_mapping;
++	struct inode *atomic_inode = NULL;
+ 	struct dnode_of_data dn;
+ 	struct page *page;
+ 	struct f2fs_io_info fio = {
+@@ -1241,9 +1241,22 @@
+ 	};
+ 	int err;
+ 
++	f2fs_down_read(&F2FS_I(inode)->i_sem);
++	if (f2fs_is_cow_file(inode)) {
++		atomic_inode = igrab(F2FS_I(inode)->atomic_inode);
++		if (!atomic_inode) {
++			f2fs_up_read(&F2FS_I(inode)->i_sem);
++			return -EBUSY;
++		}
++		mapping = atomic_inode->i_mapping;
++	}
++	f2fs_up_read(&F2FS_I(inode)->i_sem);
++
+ 	page = f2fs_grab_cache_page(mapping, index, true);
+-	if (!page)
+-		return -ENOMEM;
++	if (!page) {
++		err = -ENOMEM;
++		goto out_iput;
++	}
+ 
+ 	if (f2fs_lookup_read_extent_cache_block(inode, index,
+ 						&dn.data_blkaddr)) {
+@@ -1300,11 +1313,16 @@
+ 	f2fs_update_iostat(sbi, inode, FS_DATA_READ_IO, F2FS_BLKSIZE);
+ 	f2fs_update_iostat(sbi, NULL, FS_GDATA_READ_IO, F2FS_BLKSIZE);
+ 
++	if (atomic_inode)
++		iput(atomic_inode);
+ 	return 0;
+ put_encrypted_page:
+ 	f2fs_put_page(fio.encrypted_page, 1);
+ put_page:
+ 	f2fs_put_page(page, 1);
++out_iput:
++	if (atomic_inode)
++		iput(atomic_inode);
+ 	return err;
+ }
+ 
+@@ -1315,8 +1333,8 @@
+ static int move_data_block(struct inode *inode, block_t bidx,
+ 				int gc_type, unsigned int segno, int off)
+ {
+-	struct address_space *mapping = f2fs_is_cow_file(inode) ?
+-				F2FS_I(inode)->atomic_inode->i_mapping : inode->i_mapping;
++	struct address_space *mapping = inode->i_mapping;
++	struct inode *atomic_inode = NULL;
+ 	struct f2fs_io_info fio = {
+ 		.sbi = F2FS_I_SB(inode),
+ 		.ino = inode->i_ino,
+@@ -1338,10 +1356,23 @@
+ 				(fio.sbi->gc_mode != GC_URGENT_HIGH) ?
+ 				CURSEG_ALL_DATA_ATGC : CURSEG_COLD_DATA;
+ 
++	f2fs_down_read(&F2FS_I(inode)->i_sem);
++	if (f2fs_is_cow_file(inode)) {
++		atomic_inode = igrab(F2FS_I(inode)->atomic_inode);
++		if (!atomic_inode) {
++			f2fs_up_read(&F2FS_I(inode)->i_sem);
++			return -EBUSY;
++		}
++		mapping = atomic_inode->i_mapping;
++	}
++	f2fs_up_read(&F2FS_I(inode)->i_sem);
++
+ 	/* do not read out */
+ 	page = f2fs_grab_cache_page(mapping, bidx, false);
+-	if (!page)
+-		return -ENOMEM;
++	if (!page) {
++		err = -ENOMEM;
++		goto out_iput;
++	}
+ 
+ 	if (!check_valid_map(F2FS_I_SB(inode), segno, off)) {
+ 		err = -ENOENT;
+@@ -1468,6 +1499,9 @@
+ 	f2fs_put_dnode(&dn);
+ out:
+ 	f2fs_put_page(page, 1);
++out_iput:
++	if (atomic_inode)
++		iput(atomic_inode);
+ 	return err;
+ }
+ 
+@@ -1751,9 +1785,8 @@
+ 	unsigned int end_segno = start_segno + SEGS_PER_SEC(sbi);
+ 	unsigned int sec_end_segno;
+ 	int seg_freed = 0, migrated = 0;
+-	unsigned char type = IS_DATASEG(get_seg_entry(sbi, segno)->type) ?
+-						SUM_TYPE_DATA : SUM_TYPE_NODE;
+-	unsigned char data_type = (type == SUM_TYPE_DATA) ? DATA : NODE;
++	unsigned char type;
++	unsigned char data_type;
+ 	int submitted = 0;
+ 
+ 	if (__is_large_section(sbi)) {
+@@ -1835,6 +1868,12 @@
+ 		if (!PageUptodate(sum_page) || unlikely(f2fs_cp_error(sbi)))
+ 			goto skip;
+ 
++		if (migrated == 0) {
++			type = IS_DATASEG(get_seg_entry(sbi, segno)->type) ?
++						SUM_TYPE_DATA : SUM_TYPE_NODE;
++			data_type = (type == SUM_TYPE_DATA) ? DATA : NODE;
++		}
++
+ 		sum = page_address(sum_page);
+ 		if (type != GET_SUM_TYPE((&sum->footer))) {
+ 			f2fs_err(sbi, "Inconsistent segment (%u) type [%d, %d] in SIT and SSA",
+--- a/fs/f2fs/inode.c
++++ b/fs/f2fs/inode.c
+@@ -841,10 +841,15 @@
+ 	f2fs_abort_atomic_write(inode, true);
+ 
+ 	if (fi->cow_inode && f2fs_is_cow_file(fi->cow_inode)) {
+-		clear_inode_flag(fi->cow_inode, FI_COW_FILE);
+-		F2FS_I(fi->cow_inode)->atomic_inode = NULL;
+-		iput(fi->cow_inode);
++		struct inode *cow_inode = fi->cow_inode;
++
++		f2fs_down_write(&F2FS_I(cow_inode)->i_sem);
++		clear_inode_flag(cow_inode, FI_COW_FILE);
++		F2FS_I(cow_inode)->atomic_inode = NULL;
+ 		fi->cow_inode = NULL;
++		f2fs_up_write(&F2FS_I(cow_inode)->i_sem);
++
++		iput(cow_inode);
+ 	}
+ 
+ 	trace_f2fs_evict_inode(inode);
+--- a/fs/f2fs/super.c
++++ b/fs/f2fs/super.c
+@@ -2267,6 +2267,9 @@
+ 
+ 	/* check if we need more GC first */
+ 	unusable = f2fs_get_unusable_blocks(sbi);
++
++	f2fs_info(sbi, "%s starts, unusable: %u", __func__, unusable);
++
+ 	if (!f2fs_disable_cp_again(sbi, unusable))
+ 		goto skip_gc;
+ 
+@@ -2274,6 +2277,8 @@
+ 
+ 	sbi->gc_mode = GC_URGENT_HIGH;
+ 
++	f2fs_info(sbi, "%s: run f2fs_gc() to migrate blocks", __func__);
++
+ 	while (!f2fs_time_over(sbi, DISABLE_TIME)) {
+ 		struct f2fs_gc_control gc_control = {
+ 			.victim_segno = NULL_SEGNO,
+@@ -2294,6 +2299,12 @@
+ 			break;
+ 	}
+ 
++	f2fs_info(sbi, "%s: call sync_filesystem() to persist meta: %lld, node: %lld, data: %lld",
++			__func__,
++			get_pages(sbi, F2FS_DIRTY_META),
++			get_pages(sbi, F2FS_DIRTY_NODES),
++			get_pages(sbi, F2FS_DIRTY_DATA));
++
+ 	ret = sync_filesystem(sbi->sb);
+ 	if (ret || err) {
+ 		err = ret ? ret : err;
+@@ -2307,6 +2318,12 @@
+ 	}
+ 
+ skip_gc:
++	f2fs_info(sbi, "%s: call f2fs_write_checkpoint(), meta: %lld, node: %lld, data: %lld",
++			__func__,
++			get_pages(sbi, F2FS_DIRTY_META),
++			get_pages(sbi, F2FS_DIRTY_NODES),
++			get_pages(sbi, F2FS_DIRTY_DATA));
++
+ 	f2fs_down_write_trace(&sbi->gc_lock, &lc);
+ 	cpc.reason = CP_PAUSE;
+ 	set_sbi_flag(sbi, SBI_CP_DISABLED);
+@@ -2324,7 +2341,7 @@
+ restore_flag:
+ 	sbi->gc_mode = gc_mode;
+ 	sbi->sb->s_flags = s_flags;	/* Restore SB_RDONLY status */
+-	f2fs_info(sbi, "f2fs_disable_checkpoint() finish, err:%d", err);
++	f2fs_info(sbi, "%s finishes, err:%d", __func__, err);
+ 	return err;
+ }
+ 
+--- a/fs/file.c
++++ b/fs/file.c
+@@ -745,6 +745,7 @@
+ 
+ 	if ((flags & CLOSE_RANGE_UNSHARE) && atomic_read(&cur_fds->count) > 1) {
+ 		struct fd_range range = {fd, max_fd}, *punch_hole = &range;
++		struct task_dma_buf_info *dmabuf_info;
+ 
+ 		/*
+ 		 * If the caller requested all fds to be made cloexec we always
+@@ -764,8 +765,11 @@
+ 		 * the accounting info from the task. Leave the cur_fds->dmabuf_info so any existing
+ 		 * accounting can be unaccounted properly.
+ 		 */
+-		put_dmabuf_info(current->dmabuf_info);
++		task_lock(current);
++		dmabuf_info = current->dmabuf_info;
+ 		current->dmabuf_info = NULL;
++		task_unlock(current);
++		put_dmabuf_info(dmabuf_info);
+ 		/*
+ 		 * We used to share our file descriptor table, and have now
+ 		 * created a private one, make sure we're using it below.
+--- a/fs/fuse/backing.c
++++ b/fs/fuse/backing.c
+@@ -1048,14 +1048,10 @@
+ 	if (WARN_ON(file != vma->vm_file))
+ 		return -EIO;
+ 
+-	vma->vm_file = get_file(backing_file);
+-
++	vma_set_file(vma, backing_file);
+ 	ret = call_mmap(vma->vm_file, vma);
+-
+ 	if (ret)
+-		fput(backing_file);
+-	else
+-		fput(file);
++		return ret;
+ 
+ 	if (file->f_flags & O_NOATIME)
+ 		return ret;
+--- a/fs/fuse/dev.c
++++ b/fs/fuse/dev.c
+@@ -335,6 +335,7 @@
+ 		/* Wake up waiter sleeping in request_wait_answer() */
+ 		wake_up(&req->waitq);
+ 		trace_android_vh_fuse_request_end(current);
++		trace_android_vh_fuse_request_end_ext(req, current);
+ 	}
+ 
+ 	if (test_bit(FR_ASYNC, &req->flags))
+@@ -431,6 +432,7 @@
+ 		req->out.h.error = -ENOTCONN;
+ 	} else {
+ 		req->in.h.unique = fuse_get_unique(fiq);
++		trace_android_vh_fuse_request_send_ext(req, &fiq->waitq);
+ 		/* acquire extra reference, since request is still needed
+ 		   after fuse_request_end() */
+ 		__fuse_get_request(req);
+@@ -1280,6 +1282,7 @@
+ 	}
+ 
+ 	req = list_entry(fiq->pending.next, struct fuse_req, list);
++	trace_android_vh_fuse_request_fetch(req, current);
+ 	clear_bit(FR_PENDING, &req->flags);
+ 	list_del_init(&req->list);
+ 	spin_unlock(&fiq->lock);
+--- a/fs/inode.c
++++ b/fs/inode.c
+@@ -485,6 +485,7 @@
+ {
+ 	__inode_add_lru(inode, false);
+ }
++EXPORT_SYMBOL(inode_add_lru);
+ 
+ static void inode_lru_list_del(struct inode *inode)
+ {
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -3306,10 +3306,24 @@
+ #endif /* CONFIG_STACKLEAK_METRICS */
+ 
+ #ifdef CONFIG_DMA_SHARED_BUFFER
++
++static struct task_dma_buf_info *get_task_dmabuf_info(struct task_struct *task)
++{
++	struct task_dma_buf_info *dmabuf_info;
++
++	task_lock(task);
++	dmabuf_info = task->dmabuf_info;
++	if (dmabuf_info)
++		get_dmabuf_info(dmabuf_info);
++	task_unlock(task);
++
++	return dmabuf_info;
++}
++
+ static int proc_dmabuf_rss_show(struct seq_file *m, struct pid_namespace *ns,
+ 		     struct pid *pid, struct task_struct *task)
+ {
+-	struct task_dma_buf_info *dmabuf_info = task->dmabuf_info;
++	struct task_dma_buf_info *dmabuf_info = get_task_dmabuf_info(task);
+ 
+ 	if (dmabuf_info) {
+ 		unsigned long rss;
+@@ -3317,6 +3331,7 @@
+ 		spin_lock(&dmabuf_info->lock);
+ 		rss = dmabuf_info->rss;
+ 		spin_unlock(&dmabuf_info->lock);
++		put_dmabuf_info(dmabuf_info);
+ 		seq_printf(m, "%lu\n", rss);
+ 	}
+ 
+@@ -3327,18 +3342,22 @@
+ {
+ 	struct inode *inode = m->private;
+ 	struct task_struct *task;
++	struct task_dma_buf_info *dmabuf_info;
+ 	int ret = 0;
+ 
+ 	task = get_proc_task(inode);
+ 	if (!task)
+ 		return -ESRCH;
+ 
+-	if (task->dmabuf_info) {
++	dmabuf_info = get_task_dmabuf_info(task);
++
++	if (dmabuf_info) {
+ 		unsigned long rss_hwm;
+ 
+-		spin_lock(&task->dmabuf_info->lock);
+-		rss_hwm = task->dmabuf_info->rss_hwm;
+-		spin_unlock(&task->dmabuf_info->lock);
++		spin_lock(&dmabuf_info->lock);
++		rss_hwm = dmabuf_info->rss_hwm;
++		spin_unlock(&dmabuf_info->lock);
++		put_dmabuf_info(dmabuf_info);
+ 		seq_printf(m, "%lu\n", rss_hwm);
+ 	}
+ 
+@@ -3358,6 +3377,7 @@
+ {
+ 	struct inode *inode = file_inode(file);
+ 	struct task_struct *task;
++	struct task_dma_buf_info *dmabuf_info;
+ 	unsigned long long val;
+ 	int ret;
+ 
+@@ -3372,12 +3392,15 @@
+ 	if (!task)
+ 		return -ESRCH;
+ 
+-	if (!task->dmabuf_info) {
++	dmabuf_info = get_task_dmabuf_info(task);
++
++	if (!dmabuf_info) {
+ 		ret = -ENOENT;
+ 	} else {
+-		spin_lock(&task->dmabuf_info->lock);
+-		task->dmabuf_info->rss_hwm = task->dmabuf_info->rss;
+-		spin_unlock(&task->dmabuf_info->lock);
++		spin_lock(&dmabuf_info->lock);
++		dmabuf_info->rss_hwm = dmabuf_info->rss;
++		spin_unlock(&dmabuf_info->lock);
++		put_dmabuf_info(dmabuf_info);
+ 	}
+ 
+ 	put_task_struct(task);
+@@ -3396,13 +3419,14 @@
+ static int proc_dmabuf_pss_show(struct seq_file *m, struct pid_namespace *ns,
+ 		     struct pid *pid, struct task_struct *task)
+ {
++	struct task_dma_buf_info *dmabuf_info = get_task_dmabuf_info(task);
+ 	struct task_dma_buf_record *rec;
+ 
+-	if (task->dmabuf_info) {
++	if (dmabuf_info) {
+ 		unsigned long pss = 0;
+ 
+-		spin_lock(&task->dmabuf_info->lock);
+-		list_for_each_entry(rec, &task->dmabuf_info->dmabufs, node) {
++		spin_lock(&dmabuf_info->lock);
++		list_for_each_entry(rec, &dmabuf_info->dmabufs, node) {
+ 			s64 refs = atomic64_read(&rec->dmabuf->nr_task_refs);
+ 
+ 			if (refs <= 0) {
+@@ -3412,7 +3436,8 @@
+ 
+ 			pss += rec->dmabuf->size / (size_t)refs;
+ 		}
+-		spin_unlock(&task->dmabuf_info->lock);
++		spin_unlock(&dmabuf_info->lock);
++		put_dmabuf_info(dmabuf_info);
+ 		seq_printf(m, "%lu\n", pss);
+ 	}
+ 
+--- a/include/linux/dma-buf.h
++++ b/include/linux/dma-buf.h
+@@ -814,6 +814,7 @@
+ int dma_buf_account_task(struct dma_buf *dmabuf, struct task_dma_buf_info *dmabuf_info);
+ void dma_buf_unaccount_task(struct dma_buf *dmabuf, struct task_dma_buf_info *dmabuf_info);
+ int copy_dmabuf_info(u64 clone_flags, struct task_struct *task);
++void get_dmabuf_info(struct task_dma_buf_info *dmabuf_info);
+ void put_dmabuf_info(struct task_dma_buf_info *dmabuf_info);
+ int dma_buf_begin_new_exec(struct files_struct *old_files);
+ 
+@@ -826,6 +827,7 @@
+ 					  struct task_dma_buf_info *dmabuf_info) {}
+ static inline int copy_dmabuf_info(u64 clone_flags,
+ 				   struct task_struct *task) { return 0; }
++static inline void get_dmabuf_info(struct task_dma_buf_info *dmabuf_info) {}
+ static inline void put_dmabuf_info(struct task_dma_buf_info *dmabuf_info) {}
+ static inline int dma_buf_begin_new_exec(struct files_struct *old_files) { return 0; }
+ 
+--- a/include/linux/file.h
++++ b/include/linux/file.h
+@@ -11,6 +11,7 @@
+ #include <linux/posix_types.h>
+ #include <linux/errno.h>
+ #include <linux/cleanup.h>
++#include <linux/err.h>
+ 
+ struct file;
+ 
+@@ -93,6 +94,7 @@
+ 
+ DEFINE_CLASS(get_unused_fd, int, if (_T >= 0) put_unused_fd(_T),
+ 	     get_unused_fd_flags(flags), unsigned flags)
++DEFINE_FREE(fput, struct file *, if (!IS_ERR_OR_NULL(_T)) fput(_T))
+ 
+ extern void fd_install(unsigned int fd, struct file *file);
+ 
+--- a/include/linux/hid.h
++++ b/include/linux/hid.h
+@@ -1221,6 +1221,8 @@
+ 
+ int hid_report_raw_event(struct hid_device *hid, enum hid_report_type type, u8 *data, u32 size,
+ 			 int interrupt);
++int __hid_report_raw_event(struct hid_device *hid, enum hid_report_type type, u8 *data,
++			   size_t bufsize, u32 size, int interrupt);
+ 
+ /* HID quirks API */
+ unsigned long hid_lookup_quirk(const struct hid_device *hdev);
+@@ -1266,4 +1268,15 @@
+ #define hid_dbg_once(hid, fmt, ...)			\
+ 	dev_dbg_once(&(hid)->dev, fmt, ##__VA_ARGS__)
+ 
++#define hid_err_ratelimited(hid, fmt, ...)			\
++	dev_err_ratelimited(&(hid)->dev, fmt, ##__VA_ARGS__)
++#define hid_notice_ratelimited(hid, fmt, ...)			\
++	dev_notice_ratelimited(&(hid)->dev, fmt, ##__VA_ARGS__)
++#define hid_warn_ratelimited(hid, fmt, ...)			\
++	dev_warn_ratelimited(&(hid)->dev, fmt, ##__VA_ARGS__)
++#define hid_info_ratelimited(hid, fmt, ...)			\
++	dev_info_ratelimited(&(hid)->dev, fmt, ##__VA_ARGS__)
++#define hid_dbg_ratelimited(hid, fmt, ...)			\
++	dev_dbg_ratelimited(&(hid)->dev, fmt, ##__VA_ARGS__)
++
+ #endif
+--- a/include/linux/hid_bpf.h
++++ b/include/linux/hid_bpf.h
+@@ -147,7 +147,7 @@
+ 
+ #ifdef CONFIG_HID_BPF
+ u8 *dispatch_hid_bpf_device_event(struct hid_device *hid, enum hid_report_type type, u8 *data,
+-				  u32 *size, int interrupt);
++				  size_t *buf_size, u32 *size, int interrupt);
+ int hid_bpf_connect_device(struct hid_device *hdev);
+ void hid_bpf_disconnect_device(struct hid_device *hdev);
+ void hid_bpf_destroy_device(struct hid_device *hid);
+@@ -155,7 +155,7 @@
+ u8 *call_hid_bpf_rdesc_fixup(struct hid_device *hdev, u8 *rdesc, unsigned int *size);
+ #else /* CONFIG_HID_BPF */
+ static inline u8 *dispatch_hid_bpf_device_event(struct hid_device *hid, enum hid_report_type type,
+-						u8 *data, u32 *size, int interrupt) { return data; }
++						u8 *data, size_t *buf_size, u32 *size, int interrupt) { return data; }
+ static inline int hid_bpf_connect_device(struct hid_device *hdev) { return 0; }
+ static inline void hid_bpf_disconnect_device(struct hid_device *hdev) {}
+ static inline void hid_bpf_destroy_device(struct hid_device *hid) {}
+--- a/include/linux/mm.h
++++ b/include/linux/mm.h
+@@ -2038,8 +2038,17 @@
+ 
+ /* MIGRATE_CMA and ZONE_MOVABLE do not allow pin folios */
+ #ifdef CONFIG_MIGRATION
++extern void _trace_android_vh_mm_customize_longterm_pinnable(struct folio *folio,
++		bool *is_longterm_pinnable);
++
+ static inline bool folio_is_longterm_pinnable(struct folio *folio)
+ {
++	bool is_longterm_pinnable = false;
++
++	_trace_android_vh_mm_customize_longterm_pinnable(folio, &is_longterm_pinnable);
++	if (is_longterm_pinnable)
++		return true;
++
+ #ifdef CONFIG_CMA
+ 	int mt = folio_migratetype(folio);
+ 
+--- a/include/linux/mmap_lock.h
++++ b/include/linux/mmap_lock.h
+@@ -97,11 +97,6 @@
+ static inline void vma_end_write_all(struct mm_struct *mm) {}
+ #endif
+ 
+-static inline void mmap_init_lock(struct mm_struct *mm)
+-{
+-	init_rwsem(&mm->mmap_lock);
+-}
+-
+ static inline void mmap_write_lock(struct mm_struct *mm)
+ {
+ 	__mmap_lock_trace_start_locking(mm, true);
+--- a/include/linux/percpu-rwsem.h
++++ b/include/linux/percpu-rwsem.h
+@@ -30,6 +30,12 @@
+ #define __PERCPU_RWSEM_DEP_MAP_INIT(lockname)
+ #endif
+ 
++#ifdef CONFIG_ANDROID_VENDOR_OEM_DATA
++#define __PERCPU_RWSEM_OEM_DATA_INIT(lockname)	.android_oem_data1 = 0,
++#else
++#define __PERCPU_RWSEM_OEM_DATA_INIT(lockname)
++#endif
++
+ #define __DEFINE_PERCPU_RWSEM(name, is_static)				\
+ static DEFINE_PER_CPU(unsigned int, __percpu_rwsem_rc_##name);		\
+ is_static struct percpu_rw_semaphore name = {				\
+@@ -39,6 +45,7 @@
+ 	.waiters = __WAIT_QUEUE_HEAD_INITIALIZER(name.waiters),		\
+ 	.block = ATOMIC_INIT(0),					\
+ 	__PERCPU_RWSEM_DEP_MAP_INIT(name)				\
++	__PERCPU_RWSEM_OEM_DATA_INIT(name)				\
+ }
+ 
+ #define DEFINE_PERCPU_RWSEM(name)		\
+--- a/include/linux/pgsize_migration.h
++++ b/include/linux/pgsize_migration.h
+@@ -16,6 +16,12 @@
+ #include <linux/mm.h>
+ #include <linux/pgsize_migration_inline.h>
+ #include <linux/seq_file.h>
++#include <linux/printk.h>
++#include <linux/sched.h>
++
++#define pgmigration_err(fmt, ...) \
++	pr_err("page size migration: [%i (%s)] %s:%d: " fmt, \
++		task_pid_nr(current), current->comm, __func__, __LINE__, ## __VA_ARGS__)
+ 
+ #if PAGE_SIZE == SZ_4K && defined(CONFIG_64BIT)
+ extern void vma_set_pad_pages(struct vm_area_struct *vma,
+--- a/include/linux/rwsem.h
++++ b/include/linux/rwsem.h
+@@ -92,6 +92,12 @@
+ #define __RWSEM_OPT_INIT(lockname)
+ #endif
+ 
++#ifdef CONFIG_ANDROID_VENDOR_OEM_DATA
++#define __RWSEM_VENDOR_DATA_INIT(lockname) .android_vendor_data1 = 0,
++#else
++#define __RWSEM_VENDOR_DATA_INIT(lockname)
++#endif
++
+ #define __RWSEM_INITIALIZER(name)				\
+ 	{ __RWSEM_COUNT_INIT(name),				\
+ 	  .owner = ATOMIC_LONG_INIT(0),				\
+@@ -99,7 +105,8 @@
+ 	  .wait_lock = __RAW_SPIN_LOCK_UNLOCKED(name.wait_lock),\
+ 	  .wait_list = LIST_HEAD_INIT((name).wait_list),	\
+ 	  __RWSEM_DEBUG_INIT(name)				\
+-	  __RWSEM_DEP_MAP_INIT(name) }
++	  __RWSEM_DEP_MAP_INIT(name)				\
++	  __RWSEM_VENDOR_DATA_INIT(name) }
+ 
+ #define DECLARE_RWSEM(name) \
+ 	struct rw_semaphore name = __RWSEM_INITIALIZER(name)
+--- a/include/linux/sched/task.h
++++ b/include/linux/sched/task.h
+@@ -54,6 +54,9 @@
+ 
+ extern union thread_union init_thread_union;
+ extern struct task_struct init_task;
++#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
++extern u64 vendor_data_pad[CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX / sizeof(u64)];
++#endif
+ 
+ extern int lockdep_tasklist_lock_is_held(void);
+ 
+@@ -227,4 +230,23 @@
+ 	spin_unlock(&p->alloc_lock);
+ }
+ 
++#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
++static inline void *android_task_vendor_data(struct task_struct *p)
++{
++	if (p == &init_task)
++		return &vendor_data_pad[0];
++
++	return p + 1;
++}
++
++static inline void android_init_dynamic_vendor_data(struct task_struct *p)
++{
++	if (arch_task_struct_size > sizeof(struct task_struct))
++		memset((void *)android_task_vendor_data(p), 0x0,
++		       arch_task_struct_size - sizeof(struct task_struct));
++}
++#else /* !CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE */
++static inline void android_init_dynamic_vendor_data(struct task_struct *p) {}
++#endif /* CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE */
++
+ #endif /* _LINUX_SCHED_TASK_H */
+--- a/include/linux/swap.h
++++ b/include/linux/swap.h
+@@ -229,7 +229,9 @@
+ 	SWP_AREA_DISCARD = (1 << 9),	/* single-time swap area discards */
+ 	SWP_PAGE_DISCARD = (1 << 10),	/* freed swap page-cluster discards */
+ 	SWP_STABLE_WRITES = (1 << 11),	/* no overwrite PG_writeback pages */
+-	SWP_SYNCHRONOUS_IO = (1 << 12),	/* synchronous IO is efficient */
++	__SWP_READ_SYNCHRONOUS_IO = (1 << 12),	/* synchronous read IO is efficient */
++	__SWP_WRITE_SYNCHRONOUS_IO = (1 << 13),	/* synchronous write IO is efficient */
++	SWP_SYNCHRONOUS_IO = (__SWP_READ_SYNCHRONOUS_IO | __SWP_WRITE_SYNCHRONOUS_IO),
+ 					/* add others here before... */
+ 	SWP_SCANNING	= (1 << 14),	/* refcount in scan_swap_map */
+ };
+--- a/include/trace/hooks/dmabuf.h
++++ b/include/trace/hooks/dmabuf.h
+@@ -35,6 +35,12 @@
+ DECLARE_HOOK(android_vh_dma_buf_attr_show_end,
+ 		TP_PROTO(struct dma_buf *dmabuf),
+ 		TP_ARGS(dmabuf));
++DECLARE_HOOK(android_vh_dma_heap_buffer_alloc_lat_start,
++	TP_PROTO(unsigned long long *stime),
++	TP_ARGS(stime));
++DECLARE_HOOK(android_vh_dma_heap_buffer_alloc_lat_end,
++	TP_PROTO(unsigned long long stime, size_t len, struct dma_buf *dma_buf),
++	TP_ARGS(stime, len, dma_buf));
+ #endif /* _TRACE_HOOK_DMABUF_H */
+ /* This part must be outside protection */
+ #include <trace/define_trace.h>
+--- a/include/trace/hooks/dtask.h
++++ b/include/trace/hooks/dtask.h
+@@ -119,6 +119,9 @@
+ DECLARE_RESTRICTED_HOOK(android_rvh_percpu_rwsem_wait_complete,
+ 	TP_PROTO(struct percpu_rw_semaphore *sem, long state, bool *complete),
+ 	TP_ARGS(sem, state, complete), 1);
++DECLARE_HOOK(android_vh_percpu_rwsem_init,
++	TP_PROTO(struct percpu_rw_semaphore *sem),
++	TP_ARGS(sem));
+ 
+ struct mutex_waiter;
+ DECLARE_HOOK(android_vh_alter_mutex_list_add,
+--- a/include/trace/hooks/fuse.h
++++ b/include/trace/hooks/fuse.h
+@@ -12,12 +12,22 @@
+  */
+ 
+ struct wait_queue_head;
++struct fuse_req;
+ DECLARE_HOOK(android_vh_queue_request_and_unlock,
+ 	TP_PROTO(struct wait_queue_head *wq_head, bool sync),
+ 	TP_ARGS(wq_head, sync));
++DECLARE_HOOK(android_vh_fuse_request_send_ext,
++	TP_PROTO(struct fuse_req *req, struct wait_queue_head *wq_head),
++	TP_ARGS(req, wq_head));
+ DECLARE_HOOK(android_vh_fuse_request_end,
+ 	TP_PROTO(struct task_struct *self),
+ 	TP_ARGS(self));
++DECLARE_HOOK(android_vh_fuse_request_end_ext,
++	TP_PROTO(struct fuse_req *req, struct task_struct *self),
++	TP_ARGS(req, self));
++DECLARE_HOOK(android_vh_fuse_request_fetch,
++	TP_PROTO(struct fuse_req *req, struct task_struct *self),
++	TP_ARGS(req, self));
+ 
+ #endif /* _TRACE_HOOK_FUSE_H */
+ /* This part must be outside protection */
+--- a/include/trace/hooks/madvise.h
++++ b/include/trace/hooks/madvise.h
+@@ -28,6 +28,10 @@
+ DECLARE_HOOK(android_vh_madvise_pageout_bypass,
+ 	TP_PROTO(struct mm_struct *mm, bool pageout, int *ret),
+ 	TP_ARGS(mm, pageout, ret));
++DECLARE_HOOK(android_vh_mm_do_madvise_bypass,
++	TP_PROTO(struct mm_struct *mm, unsigned long start, size_t len,
++		 int behavior, int *error, bool *bypass),
++	TP_ARGS(mm, start, len, behavior, error, bypass));
+ 
+ #endif
+ 
+--- a/include/trace/hooks/mm.h
++++ b/include/trace/hooks/mm.h
+@@ -18,6 +18,7 @@
+ struct track;
+ struct compact_control;
+ struct vm_unmapped_area_info;
++struct cma;
+ 
+ DECLARE_RESTRICTED_HOOK(android_rvh_shmem_get_folio,
+ 			TP_PROTO(struct shmem_inode_info *info, struct folio **folio),
+@@ -288,6 +289,12 @@
+ DECLARE_HOOK(android_vh_mm_direct_reclaim_exit,
+ 	TP_PROTO(unsigned long did_some_progress, int retry_times),
+ 	TP_ARGS(did_some_progress, retry_times));
++DECLARE_HOOK(android_vh_mm_direct_reclaim_start,
++       TP_PROTO(u64 *stime),
++       TP_ARGS(stime));
++DECLARE_HOOK(android_vh_mm_direct_reclaim_end,
++       TP_PROTO(unsigned int order, u64 stime),
++       TP_ARGS(order, stime));
+ struct oom_control;
+ DECLARE_HOOK(android_vh_mm_may_oom_exit,
+ 	TP_PROTO(struct oom_control *oc, unsigned long did_some_progress),
+@@ -400,6 +407,10 @@
+ DECLARE_HOOK(android_vh_mark_page_accessed,
+ 	TP_PROTO(struct folio *folio),
+ 	TP_ARGS(folio));
++DECLARE_HOOK(android_vh_filemap_adjust_folio_flags,
++	TP_PROTO(struct address_space *mapping, struct folio *folio,
++		pgoff_t index),
++	TP_ARGS(mapping, folio, index));
+ DECLARE_HOOK(android_vh_filemap_add_folio,
+ 	TP_PROTO(struct address_space *mapping, struct folio *folio,
+ 		pgoff_t index),
+@@ -443,6 +454,9 @@
+ DECLARE_HOOK(android_vh_do_async_mmap_readahead,
+ 	TP_PROTO(struct vm_fault *vmf, struct folio *folio, bool *skip),
+ 	TP_ARGS(vmf, folio, skip));
++DECLARE_HOOK(android_vh_do_sync_mmap_readahead,
++	TP_PROTO(struct vm_fault *vmf, bool *skip),
++	TP_ARGS(vmf, skip));
+ DECLARE_HOOK(android_vh_mm_free_page,
+ 	TP_PROTO(struct page *page),
+ 	TP_ARGS(page));
+@@ -479,6 +493,12 @@
+ 	TP_PROTO(struct page *page, unsigned int order,
+ 		int __bitwise flags, bool *skip_free_pages_ok),
+ 	TP_ARGS(page, order, flags, skip_free_pages_ok));
++DECLARE_HOOK(android_vh_free_page_bypass,
++	TP_PROTO(struct page *page, unsigned int order, bool *skip_free_page),
++	TP_ARGS(page, order, skip_free_page));
++DECLARE_HOOK(android_vh_free_folio_bypass,
++	TP_PROTO(struct folio *folio, unsigned int order, bool *skip_free_folio),
++	TP_ARGS(folio, order, skip_free_folio));
+ DECLARE_HOOK(android_vh_free_unref_page_list_bypass,
+ 	TP_PROTO(struct list_head *list, bool *skip),
+ 	TP_ARGS(list, skip));
+@@ -531,9 +551,24 @@
+ DECLARE_HOOK(android_vh_cma_alloc_set_max_retries,
+ 	TP_PROTO(int *max_retries),
+ 	TP_ARGS(max_retries));
++DECLARE_HOOK(android_vh_cma_alloc_bypass,
++	TP_PROTO(struct cma *cma, unsigned long count, unsigned int align,
++		gfp_t gfp_mask, struct page **page, bool *bypass),
++	TP_ARGS(cma, count, align, gfp_mask, page, bypass));
++DECLARE_HOOK(android_vh_cma_release_bypass,
++	TP_PROTO(struct cma *cma, const struct page *pages, unsigned long count,
++		bool *bypass),
++	TP_ARGS(cma, pages, count, bypass));
++DECLARE_HOOK(android_vh_cma_alloc_end,
++	TP_PROTO(struct cma *cma, unsigned long pfn, const struct page *pages,
++		unsigned long count, unsigned int align, int ret),
++	TP_ARGS(cma, pfn, pages, count, align, ret));
+ DECLARE_HOOK(android_vh_compact_finished,
+ 	TP_PROTO(bool *abort_compact),
+ 	TP_ARGS(abort_compact));
++DECLARE_HOOK(android_vh_compact_bypass,
++	TP_PROTO(struct compact_control *cc, bool *bypass),
++	TP_ARGS(cc, bypass));
+ DECLARE_HOOK(android_vh_madvise_cold_or_pageout_abort,
+ 	TP_PROTO(struct vm_area_struct *vma, bool *abort_madvise),
+ 	TP_ARGS(vma, abort_madvise));
+@@ -558,6 +593,9 @@
+ DECLARE_HOOK(android_vh_cma_alloc_retry,
+ 	TP_PROTO(char *name, int *retry),
+ 	TP_ARGS(name, retry));
++DECLARE_HOOK(android_vh_adjust_swap_info_flags,
++	TP_PROTO(unsigned long *flags),
++	TP_ARGS(flags));
+ DECLARE_HOOK(android_vh_do_group_exit,
+ 	TP_PROTO(struct task_struct *tsk),
+ 	TP_ARGS(tsk));
+@@ -682,6 +720,59 @@
+ 		unsigned long start, unsigned long nr_pages,
+ 		struct page **pages),
+ 	TP_ARGS(rc, nr_pinned_pages, start, nr_pages, pages), 5);
++DECLARE_RESTRICTED_HOOK(android_rvh_read_swap_cache_async_timeout,
++	TP_PROTO(size_t *count, bool *skip),
++	TP_ARGS(count, skip), 2);
++DECLARE_HOOK(android_vh_folio_add_file_rmap,
++	TP_PROTO(struct folio *folio, struct page *page, int nr_pages,
++		 int level),
++	TP_ARGS(folio, page, nr_pages, level));
++DECLARE_HOOK(android_vh_readahead_add_folio,
++	TP_PROTO(struct folio *folio, struct address_space *mapping),
++	TP_ARGS(folio, mapping));
++DECLARE_HOOK(android_vh_folio_remove_rmap,
++	TP_PROTO(struct folio *folio, struct page *page, int nr_pages,
++		 int level),
++	TP_ARGS(folio, page, nr_pages, level));
++DECLARE_HOOK(android_vh_folios_put_direct_free,
++	TP_PROTO(struct folio *folio, unsigned int nr_refs,
++		 struct lruvec **lruvec, unsigned long flags, bool *direct_free),
++	TP_ARGS(folio, nr_refs, lruvec, flags, direct_free));
++DECLARE_HOOK(android_vh_folios_put_refs_direct_free_extent,
++	TP_PROTO(struct folio *folio, unsigned int nr_refs,
++		 struct lruvec **lruvec, unsigned long flags, bool *direct_free),
++	TP_ARGS(folio, nr_refs, lruvec, flags, direct_free));
++DECLARE_HOOK(android_vh_free_pages_and_swap_cache,
++	TP_PROTO(struct folio *folio),
++	TP_ARGS(folio));
++DECLARE_HOOK(android_vh_cma_alloc_lat_start,
++	TP_PROTO(unsigned long long *stime),
++	TP_ARGS(stime));
++DECLARE_HOOK(android_vh_cma_alloc_lat_end,
++	TP_PROTO(unsigned long long stime,unsigned long count),
++	TP_ARGS(stime,count));
++DECLARE_HOOK(android_vh_mm_customize_longterm_pinnable,
++	TP_PROTO(struct folio *folio, bool *is_longterm_pinnable),
++	TP_ARGS(folio, is_longterm_pinnable));
++DECLARE_HOOK(android_vh_mm_migrate_one_page,
++	TP_PROTO(struct page *page, const vm_flags_t vm_flags),
++	TP_ARGS(page, vm_flags));
++DECLARE_HOOK(android_vh_mm_remove_migration_pte_bypass,
++	TP_PROTO(struct folio *dst, struct vm_area_struct *vma, unsigned long addr,
++		 struct folio *src, bool *bypass),
++	TP_ARGS(dst, vma, addr, src, bypass));
++DECLARE_HOOK(android_vh_mm_split_huge_page_bypass,
++	TP_PROTO(struct page *page, struct list_head *list, int *ret, bool *bypass),
++	TP_ARGS(page, list, ret, bypass));
++DECLARE_HOOK(android_vh_mm_try_split_folio_bypass,
++	TP_PROTO(struct folio *folio, bool *bypass),
++	TP_ARGS(folio, bypass));
++DECLARE_HOOK(android_vh_folio_end_writeback,
++	TP_PROTO(struct folio *folio),
++	TP_ARGS(folio));
++DECLARE_HOOK(android_vh_folio_start_writeback,
++	TP_PROTO(struct folio *folio),
++	TP_ARGS(folio));
+ #endif /* _TRACE_HOOK_MM_H */
+ 
+ /* This part must be outside protection */
+--- a/include/trace/hooks/mmc.h
++++ b/include/trace/hooks/mmc.h
+@@ -9,7 +9,7 @@
+ struct mmc_host;
+ struct mmc_card;
+ struct mmc_queue;
+-
++struct sdhci_host;
+ /*
+  * Following tracepoints are not exported in tracefs and provide a
+  * mechanism for vendor modules to hook and extend functionality
+@@ -30,6 +30,22 @@
+ 	TP_PROTO(struct mmc_card *card, struct mmc_queue *mq),
+ 	TP_ARGS(card, mq));
+ 
++DECLARE_HOOK(android_vh_mmc_blk_reset,
++	TP_PROTO(struct mmc_host *host, int err),
++	TP_ARGS(host, err));
++
++DECLARE_HOOK(android_vh_mmc_attach_sd,
++	TP_PROTO(struct mmc_host *host, int err),
++	TP_ARGS(host, err));
++
++DECLARE_HOOK(android_vh_sdhci_get_cd,
++	TP_PROTO(struct sdhci_host *host),
++	TP_ARGS(host));
++
++DECLARE_HOOK(android_vh_mmc_gpio_cd_irqt,
++	TP_PROTO(struct mmc_host *host),
++	TP_ARGS(host));
++
+ #endif /* _TRACE_HOOK_MMC_H */
+ /* This part must be outside protection */
+ #include <trace/define_trace.h>
+--- /dev/null
++++ b/include/trace/hooks/rcu.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#undef TRACE_SYSTEM
++#define TRACE_SYSTEM rcu
++
++#undef TRACE_INCLUDE_PATH
++#define TRACE_INCLUDE_PATH trace/hooks
++
++#if !defined(_TRACE_HOOK_RCU_H) || defined(TRACE_HEADER_MULTI_READ)
++#define _TRACE_HOOK_RCU_H
++
++#include <trace/hooks/vendor_hooks.h>
++struct rt_mutex;
++
++DECLARE_HOOK(android_vh_sync_rcu_wait_start,
++	TP_PROTO(struct task_struct *self),
++	TP_ARGS(self));
++
++DECLARE_HOOK(android_vh_sync_rcu_wait_end,
++	TP_PROTO(struct task_struct *self),
++	TP_ARGS(self));
++
++DECLARE_HOOK(android_vh_rcu_boost_start,
++	TP_PROTO(struct rt_mutex *mtx, struct task_struct *t),
++	TP_ARGS(mtx, t));
++
++DECLARE_HOOK(android_vh_rcu_boost_end,
++	TP_PROTO(struct rt_mutex *mtx, struct task_struct *t),
++	TP_ARGS(mtx, t));
++
++#endif /* _TRACE_HOOK_RCU_H */
++
++/* This part must be outside protection */
++#include <trace/define_trace.h>
++
+--- a/include/trace/hooks/sched.h
++++ b/include/trace/hooks/sched.h
+@@ -281,6 +281,14 @@
+ 	TP_PROTO(struct task_struct *p),
+ 	TP_ARGS(p));
+ 
++DECLARE_HOOK(android_vh_mmap_lock_init,
++	TP_PROTO(struct rw_semaphore *sem),
++	TP_ARGS(sem));
++
++DECLARE_HOOK(android_vh_mmap_lock_free,
++	TP_PROTO(struct rw_semaphore *sem),
++	TP_ARGS(sem));
++
+ DECLARE_HOOK(android_vh_copy_process,
+ 	TP_PROTO(struct task_struct *p, int nr_threads),
+ 	TP_ARGS(p, nr_threads));
+--- a/include/trace/hooks/vmscan.h
++++ b/include/trace/hooks/vmscan.h
+@@ -108,6 +108,12 @@
+ DECLARE_HOOK(android_vh_handle_trylock_failed_folio,
+ 	TP_PROTO(struct list_head *folio_list),
+ 	TP_ARGS(folio_list));
++DECLARE_HOOK(android_vh_folio_skip_activate,
++	TP_PROTO(struct folio *folio, bool *skip),
++	TP_ARGS(folio, skip));
++DECLARE_HOOK(android_vh_folio_trylock_clear_bypass,
++	TP_PROTO(struct folio *folio, bool *bypass),
++	TP_ARGS(folio, bypass));
+ DECLARE_HOOK(android_vh_folio_trylock_set,
+ 	TP_PROTO(struct folio *folio),
+ 	TP_ARGS(folio));
+@@ -150,6 +156,9 @@
+ DECLARE_HOOK(android_vh_mm_customize_file_is_tiny,
+ 	TP_PROTO(unsigned int may_swap, int order, int highest_zoneidx, bool *file_is_tiny),
+ 	TP_ARGS(may_swap, order, highest_zoneidx, file_is_tiny));
++DECLARE_HOOK(android_vh_mm_get_zone_mark,
++	TP_PROTO(struct zone *zone, unsigned long *mark),
++	TP_ARGS(zone, mark));
+ #endif /* _TRACE_HOOK_VMSCAN_H */
+ /* This part must be outside protection */
+ #include <trace/define_trace.h>
+--- a/include/ufs/ufshcd.h
++++ b/include/ufs/ufshcd.h
+@@ -1321,6 +1321,9 @@
+ void ufshcd_mcq_config_mac(struct ufs_hba *hba, u32 max_active_cmds);
+ u32 ufshcd_mcq_read_cqis(struct ufs_hba *hba, int i);
+ void ufshcd_mcq_write_cqis(struct ufs_hba *hba, u32 val, int i);
++unsigned long ufshcd_mcq_poll_n_cqe_lock(struct ufs_hba *hba,
++					 struct ufs_hw_queue *hwq,
++					 unsigned int max_compl);
+ unsigned long ufshcd_mcq_poll_cqe_lock(struct ufs_hba *hba,
+ 					 struct ufs_hw_queue *hwq);
+ void ufshcd_mcq_make_queues_operational(struct ufs_hba *hba);
+--- a/init/Kconfig.gki
++++ b/init/Kconfig.gki
+@@ -251,6 +251,21 @@
+ 	help
+ 	  Android Networking tests fail without this.
+ 
++config GKI_DYNAMIC_TASK_STRUCT_SIZE
++	bool "Dynamic task_struct size needed for GKI"
++	select ARCH_WANTS_DYNAMIC_TASK_STRUCT
++	help
++	  Avoid static allocation of memory for vendor data in task_struct.
++
++config GKI_TASK_STRUCT_VENDOR_SIZE_MAX
++	int "Max vendor data size in bytes"
++	default 512
++	depends on GKI_DYNAMIC_TASK_STRUCT_SIZE
++	help
++	  Allows vendor to choose the maximum size which can be added to
++	  task_struct dynamically when the GKI_DYNAMIC_TASK_STRUCT_SIZE
++	  option is enabled.
++
+ # Atrocities needed for
+ # a) building GKI modules in separate tree, or
+ # b) building drivers that are not modularizable
+@@ -285,6 +300,7 @@
+ 	select GKI_HIDDEN_MM_CONFIGS
+ 	select GKI_HIDDEN_ETHERNET_CONFIGS
+ 	select GKI_HIDDEN_DMA_CONFIGS
++	select GKI_DYNAMIC_TASK_STRUCT_SIZE
+ 
+ 	help
+ 	  Dummy config option used to enable core functionality used by
+--- a/init/init_task.c
++++ b/init/init_task.c
+@@ -222,6 +222,11 @@
+ };
+ EXPORT_SYMBOL(init_task);
+ 
++#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
++u64 vendor_data_pad[CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX / sizeof(u64)];
++EXPORT_SYMBOL_GPL(vendor_data_pad);
++#endif
++
+ /*
+  * Initial thread structure. Alignment of this is handled by a special
+  * linker map entry.
+--- a/init/main.c
++++ b/init/main.c
+@@ -980,6 +980,31 @@
+ 		pr_notice("%s%s\n", KERNEL_CMDLINE_PREFIX, cmdline);
+ }
+ 
++#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
++static void __init setup_arch_task_struct_size(void)
++{
++	arch_task_struct_size = sizeof(struct task_struct);
++}
++
++static int __init task_struct_vendor_size_setup(char *str)
++{
++	u64 size;
++
++	if (!str)
++		return -EINVAL;
++
++	size = memparse(str, &str);
++
++	if (size < 0 || size > CONFIG_GKI_TASK_STRUCT_VENDOR_SIZE_MAX)
++		return -EINVAL;
++
++	arch_task_struct_size = sizeof(struct task_struct) + size;
++
++	return 0;
++}
++early_param("android_arch_task_struct_size", task_struct_vendor_size_setup);
++#endif
++
+ asmlinkage __visible __init __no_sanitize_address __noreturn __no_stack_protector
+ void start_kernel(void)
+ {
+@@ -1003,6 +1028,9 @@
+ 	boot_cpu_init();
+ 	page_address_init();
+ 	pr_notice("%s", linux_banner);
++#ifdef CONFIG_GKI_DYNAMIC_TASK_STRUCT_SIZE
++	setup_arch_task_struct_size();
++#endif
+ 	early_security_init();
+ 	setup_arch(&command_line);
+ 	setup_boot_config();
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -277,7 +277,6 @@
+ 	}
+ 
+ 	write_unlock_irq(&tasklist_lock);
+-	seccomp_filter_release(p);
+ 	proc_flush_pid(thread_pid);
+ 	put_pid(thread_pid);
+ 	release_thread(p);
+@@ -833,6 +832,8 @@
+ 	io_uring_files_cancel();
+ 	exit_signals(tsk);  /* sets PF_EXITING */
+ 
++	seccomp_filter_release(tsk);
++
+ 	trace_android_vh_exit_check(current);
+ 
+ 	trace_android_vh_lock_task_exit(tsk);
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -957,6 +957,7 @@
+ 	mm_pasid_drop(mm);
+ 	mm_destroy_cid(mm);
+ 	percpu_counter_destroy_many(mm->rss_stat, NR_MM_COUNTERS);
++	trace_android_vh_mmap_lock_free(&mm->mmap_lock);
+ 
+ 	free_mm(mm);
+ }
+@@ -1237,7 +1238,7 @@
+ #endif
+ 	android_init_vendor_data(tsk, 1);
+ 	android_init_oem_data(tsk, 1);
+-
++	android_init_dynamic_vendor_data(tsk);
+ 	trace_android_vh_dup_task_struct(tsk, orig);
+ 	return tsk;
+ 
+@@ -1296,6 +1297,12 @@
+ #endif
+ }
+ 
++static void mmap_init_lock(struct mm_struct *mm)
++{
++	init_rwsem(&mm->mmap_lock);
++	trace_android_vh_mmap_lock_init(&mm->mmap_lock);
++}
++
+ static struct mm_struct *mm_init(struct mm_struct *mm, struct task_struct *p,
+ 	struct user_namespace *user_ns)
+ {
+@@ -3456,6 +3463,7 @@
+ 	struct files_struct *new_fd = NULL;
+ 	struct cred *new_cred = NULL;
+ 	struct nsproxy *new_nsproxy = NULL;
++	struct task_dma_buf_info *dmabuf_info = NULL;
+ 	int do_sysvsem = 0;
+ 	int err;
+ 
+@@ -3540,10 +3548,22 @@
+ 			spin_unlock(&fs->lock);
+ 		}
+ 
+-		if (new_fd)
++		if (new_fd) {
+ 			swap(current->files, new_fd);
+ 
++			/*
++			 * This is a new partial sharing relationship for the current task, since we
++			 * have a new files_struct (and the MM might still be shared). Since partial
++			 * sharing is not supported for dmabuf accounting, we need to remove the
++			 * accounting info from the task. Leave the mm->dmabuf_info so any existing
++			 * accounting can be unaccounted properly.
++			 */
++			dmabuf_info = current->dmabuf_info;
++			current->dmabuf_info = NULL;
++		}
++
+ 		task_unlock(current);
++		put_dmabuf_info(dmabuf_info);
+ 
+ 		if (new_cred) {
+ 			/* Install the new user namespace */
+@@ -3584,6 +3604,7 @@
+ {
+ 	struct task_struct *task = current;
+ 	struct files_struct *old, *copy = NULL;
++	struct task_dma_buf_info *dmabuf_info;
+ 	int error;
+ 
+ 	error = unshare_fd(CLONE_FILES, &copy);
+@@ -3595,16 +3616,17 @@
+ 	task->files = copy;
+ 
+ 	/*
+-	 * This is a new partial sharing relationship for task, since we have a new
+-	 * files_struct (but the MM is still used). Since partial sharing is not
+-	 * supported for dmabuf accounting, we need to remove the accounting info
+-	 * from the task. Leave the mm->dmabuf_info so any existing accounting can
+-	 * be unaccounted properly. The fixup for this new files_struct happens
+-	 * externally with appropriate locking.
++	 * This is a new partial sharing relationship for the current task, since we have a new
++	 * files_struct (and the MM might still be shared). Since partial sharing is not
++	 * supported for dmabuf accounting, we need to remove the accounting info from the task.
++	 * Leave the mm->dmabuf_info so any existing accounting can be unaccounted properly. For
++	 * execs where we also have a new MM, the fixup for this new files_struct happens externally
++	 * with appropriate locking in dma_buf_begin_new_exec.
+ 	 */
+-	put_dmabuf_info(task->dmabuf_info);
++	dmabuf_info = task->dmabuf_info;
+ 	task->dmabuf_info = NULL;
+ 	task_unlock(task);
++	put_dmabuf_info(dmabuf_info);
+ 	put_files_struct(old);
+ 	return 0;
+ }
+--- a/kernel/locking/percpu-rwsem.c
++++ b/kernel/locking/percpu-rwsem.c
+@@ -40,6 +40,8 @@
+ 	debug_check_no_locks_freed((void *)sem, sizeof(*sem));
+ 	lockdep_init_map(&sem->dep_map, name, key, 0);
+ #endif
++	trace_android_vh_percpu_rwsem_init(sem);
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(__percpu_init_rwsem);
+--- a/kernel/rcu/tree_exp.h
++++ b/kernel/rcu/tree_exp.h
+@@ -9,6 +9,8 @@
+ 
+ #include <linux/lockdep.h>
+ 
++#include <trace/hooks/rcu.h>
++
+ static void rcu_exp_handler(void *unused);
+ static int rcu_print_task_exp_stall(struct rcu_node *rnp);
+ static void rcu_exp_print_detail_task_stall_rnp(struct rcu_node *rnp);
+@@ -1016,8 +1018,10 @@
+ 
+ 	/* Wait for expedited grace period to complete. */
+ 	rnp = rcu_get_root();
++	trace_android_vh_sync_rcu_wait_start(current);
+ 	wait_event(rnp->exp_wq[rcu_seq_ctr(s) & 0x3],
+ 		   sync_exp_work_done(s));
++	trace_android_vh_sync_rcu_wait_end(current);
+ 	smp_mb(); /* Work actions happen before return. */
+ 
+ 	/* Let the next expedited grace period start. */
+--- a/kernel/rcu/tree_plugin.h
++++ b/kernel/rcu/tree_plugin.h
+@@ -10,6 +10,7 @@
+  * Author: Ingo Molnar <mingo@elte.hu>
+  *	   Paul E. McKenney <paulmck@linux.ibm.com>
+  */
++#include <trace/hooks/rcu.h>
+ 
+ #include "../locking/rtmutex_common.h"
+ 
+@@ -1130,7 +1131,9 @@
+ 	rt_mutex_init_proxy_locked(&rnp->boost_mtx.rtmutex, t);
+ 	raw_spin_unlock_irqrestore_rcu_node(rnp, flags);
+ 	/* Lock only for side effect: boosts task t's priority. */
++	trace_android_vh_rcu_boost_start(&rnp->boost_mtx, t);
+ 	rt_mutex_lock(&rnp->boost_mtx);
++	trace_android_vh_rcu_boost_end(&rnp->boost_mtx, t);
+ 	rt_mutex_unlock(&rnp->boost_mtx);  /* Then keep lockdep happy. */
+ 	rnp->n_boosts++;
+ 
+--- a/kernel/sched/vendor_hooks.c
++++ b/kernel/sched/vendor_hooks.c
+@@ -47,6 +47,8 @@
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_update_deadline);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_set_cpus_allowed_by_task);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_free_task);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mmap_lock_init);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mmap_lock_free);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_copy_process);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_uclamp_eff_get);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_rvh_after_enqueue_task);
+--- a/kernel/seccomp.c
++++ b/kernel/seccomp.c
+@@ -502,6 +502,9 @@
+ 		/* Skip current, since it is initiating the sync. */
+ 		if (thread == caller)
+ 			continue;
++		/* Skip exited threads. */
++		if (thread->flags & PF_EXITING)
++			continue;
+ 
+ 		if (thread->seccomp.mode == SECCOMP_MODE_DISABLED ||
+ 		    (thread->seccomp.mode == SECCOMP_MODE_FILTER &&
+@@ -563,18 +566,21 @@
+  * @tsk: task the filter should be released from.
+  *
+  * This function should only be called when the task is exiting as
+- * it detaches it from its filter tree. As such, READ_ONCE() and
+- * barriers are not needed here, as would normally be needed.
++ * it detaches it from its filter tree. PF_EXITING has to be set
++ * for the task.
+  */
+ void seccomp_filter_release(struct task_struct *tsk)
+ {
+-	struct seccomp_filter *orig = tsk->seccomp.filter;
++	struct seccomp_filter *orig;
+ 
+-	/* We are effectively holding the siglock by not having any sighand. */
+-	WARN_ON(tsk->sighand != NULL);
++	if (WARN_ON((tsk->flags & PF_EXITING) == 0))
++		return;
+ 
++	spin_lock_irq(&tsk->sighand->siglock);
++	orig = tsk->seccomp.filter;
+ 	/* Detach task from its filter tree. */
+ 	tsk->seccomp.filter = NULL;
++	spin_unlock_irq(&tsk->sighand->siglock);
+ 	__seccomp_filter_release(orig);
+ }
+ 
+@@ -602,6 +608,13 @@
+ 		if (thread == caller)
+ 			continue;
+ 
++		/*
++		 * Skip exited threads. seccomp_filter_release could have
++		 * been already called for this task.
++		 */
++		if (thread->flags & PF_EXITING)
++			continue;
++
+ 		/* Get a task reference for the new leaf node. */
+ 		get_seccomp_filter(caller);
+ 
+--- a/mm/cma.c
++++ b/mm/cma.c
+@@ -470,6 +470,8 @@
+ 	int ret = -ENOMEM;
+ 	int num_attempts = 0;
+ 	int max_retries = 5;
++	bool bypass = false;
++	u64 stime = 0;
+ 
+ 	if (WARN_ON_ONCE((gfp_mask & GFP_KERNEL) == 0 ||
+ 		(gfp_mask & ~(GFP_KERNEL|__GFP_NOWARN|__GFP_NORETRY)) != 0))
+@@ -478,6 +480,11 @@
+ 	if (!cma || !cma->count || !cma->bitmap)
+ 		goto out;
+ 
++	trace_android_vh_cma_alloc_bypass(cma, count, align, gfp_mask,
++				&page, &bypass);
++	if (bypass)
++		return page;
++
+ 	pr_debug("%s(cma %p, name: %s, count %lu, align %d)\n", __func__,
+ 		(void *)cma, cma->name, count, align);
+ 
+@@ -496,6 +503,7 @@
+ 
+ 	trace_cma_alloc_start(cma->name, count, align);
+ 	trace_android_vh_cma_alloc_retry(cma->name, &max_retries);
++	trace_android_vh_cma_alloc_lat_start(&stime);
+ 	for (;;) {
+ 		spin_lock_irq(&cma->lock);
+ 		bitmap_no = bitmap_find_next_zero_area_off(cma->bitmap,
+@@ -557,6 +565,7 @@
+ 	}
+ 
+ 	trace_cma_alloc_finish(cma->name, pfn, page, count, align, ret);
++	trace_android_vh_cma_alloc_end(cma, pfn, page, count, align, ret);
+ 
+ 	/*
+ 	 * CMA can allocate multiple page blocks, which results in different
+@@ -576,6 +585,7 @@
+ 
+ 	pr_debug("%s(): returned %p\n", __func__, page);
+ out:
++	trace_android_vh_cma_alloc_lat_end(stime, count);
+ 	if (page) {
+ 		count_vm_event(CMA_ALLOC_SUCCESS);
+ 		cma_sysfs_account_success_pages(cma, count);
+@@ -640,6 +650,7 @@
+ 		 unsigned long count)
+ {
+ 	unsigned long pfn;
++	bool bypass = false;
+ 
+ 	if (!cma_pages_valid(cma, pages, count))
+ 		return false;
+@@ -650,6 +661,10 @@
+ 
+ 	VM_BUG_ON(pfn + count > cma->base_pfn + cma->count);
+ 
++	trace_android_vh_cma_release_bypass(cma, pages, count, &bypass);
++	if (bypass)
++		return true;
++
+ 	free_contig_range(pfn, count);
+ 	cma_clear_bitmap(cma, pfn, count);
+ 	trace_cma_release(cma->name, pfn, pages, count);
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -2216,6 +2216,7 @@
+ 	const int migratetype = cc->migratetype;
+ 	int ret;
+ 	bool abort_compact = false;
++	bool bypass = false;
+ 
+ 	/* Compaction run completes if the migrate and free scanner meet */
+ 	if (compact_scanners_met(cc)) {
+@@ -2256,6 +2257,10 @@
+ 		goto out;
+ 	}
+ 
++	trace_android_vh_compact_bypass(cc, &bypass);
++	if (bypass)
++		return COMPACT_SUCCESS;
++
+ 	if (is_via_compact_memory(cc->order)) {
+ 		bool compact_enough = false;
+ 
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -250,6 +250,7 @@
+ 	filemap_unaccount_folio(mapping, folio);
+ 	page_cache_delete(mapping, folio, shadow);
+ }
++EXPORT_SYMBOL(__filemap_remove_folio);
+ 
+ void filemap_free_folio(struct address_space *mapping, struct folio *folio)
+ {
+@@ -1013,6 +1014,7 @@
+ 				return ret;
+ 			}
+ 		}
++		trace_android_vh_filemap_adjust_folio_flags(mapping, folio, index);
+ 		folio_add_lru(folio);
+ 	}
+ 	return ret;
+@@ -1698,6 +1700,7 @@
+ 		BUG();
+ 
+ 	smp_mb__after_atomic();
++	trace_android_vh_folio_end_writeback(folio);
+ 	folio_wake(folio, PG_writeback);
+ 	acct_reclaim_writeback(folio);
+ 	folio_put(folio);
+@@ -3262,6 +3265,11 @@
+ 	struct file *fpin = NULL;
+ 	unsigned long vm_flags = vmf->vma->vm_flags;
+ 	unsigned int mmap_miss;
++	bool skip = false;
++
++	trace_android_vh_do_sync_mmap_readahead(vmf, &skip);
++	if (skip)
++		return fpin;
+ 
+ #ifdef CONFIG_TRANSPARENT_HUGEPAGE
+ 	/* Use the readahead code, even if readahead is disabled */
+--- a/mm/gup.c
++++ b/mm/gup.c
+@@ -401,6 +401,17 @@
+ EXPORT_SYMBOL(unpin_user_pages);
+ 
+ /*
++ * trace_android_vh_mm_customize_longterm_pinnable is called in include/linux/mm.h
++ * by including include/trace/hooks/mm.h, which will result to build-err.
++ * So we create func: _trace_android_vh_mm_customize_longterm_pinnable.
++ */
++void _trace_android_vh_mm_customize_longterm_pinnable(struct folio *folio,
++		bool *is_longterm_pinnable)
++{
++	trace_android_vh_mm_customize_longterm_pinnable(folio, is_longterm_pinnable);
++}
++
++/*
+  * Set the MMF_HAS_PINNED if not set yet; after set it'll be there for the mm's
+  * lifecycle.  Avoid setting the bit unless necessary, or it might cause write
+  * cache bouncing on large SMP machines for concurrent pinned gups.
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -3394,6 +3394,7 @@
+ 	int extra_pins, ret;
+ 	pgoff_t end;
+ 	bool is_hzp;
++	bool bypass = false;
+ 
+ 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
+ 	VM_BUG_ON_FOLIO(!folio_test_large(folio), folio);
+@@ -3464,6 +3465,10 @@
+ 			end = shmem_fallocend(mapping->host, end);
+ 	}
+ 
++	trace_android_vh_mm_split_huge_page_bypass(page, list, &ret, &bypass);
++	if (bypass)
++		goto out_unlock;
++
+ 	/*
+ 	 * Racy check if we can split the page, before unmap_folio() will
+ 	 * split PMDs
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -1644,6 +1644,7 @@
+ 	size_t len;
+ 	struct blk_plug plug;
+ 	struct madvise_behavior madv_behavior = {.behavior = behavior};
++	bool bypass = false;
+ 
+ 	if (!madvise_behavior_valid(behavior))
+ 		return -EINVAL;
+@@ -1677,6 +1678,11 @@
+ 	}
+ #endif
+ 
++	trace_android_vh_mm_do_madvise_bypass(mm, start, len, behavior,
++					      &error, &bypass);
++	if (bypass)
++		return error;
++
+ 	start = get_untagged_addr(mm, start);
+ 	end = start + len;
+ 
+--- a/mm/memcontrol.c
++++ b/mm/memcontrol.c
+@@ -1254,6 +1254,7 @@
+ 
+ 	return memcg;
+ }
++EXPORT_SYMBOL_GPL(mem_cgroup_iter);
+ 
+ /**
+  * mem_cgroup_iter_break - abort a hierarchy walk prematurely
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -5174,16 +5174,24 @@
+ 	pgoff_t pte_off = pte_index(vmf->address);
+ 	/* The page offset of vmf->address within the VMA. */
+ 	pgoff_t vma_off = vmf->pgoff - vmf->vma->vm_pgoff;
++	pgoff_t nr_data_pages = vma_data_pages(vmf->vma);
+ 	pgoff_t from_pte, to_pte;
+ 	vm_fault_t ret;
+ 
++	/*
++	 * Fault occurred in the padding region. There are no file-cache pages
++	 * to map in this region, so skip fault-around.
++	 */
++	if (vma_off >= nr_data_pages)
++		return 0;
++
+ 	/* The PTE offset of the start address, clamped to the VMA. */
+ 	from_pte = max(ALIGN_DOWN(pte_off, nr_pages),
+ 		       pte_off - min(pte_off, vma_off));
+ 
+ 	/* The PTE offset of the end address, clamped to the VMA and PTE. */
+ 	to_pte = min3(from_pte + nr_pages, (pgoff_t)PTRS_PER_PTE,
+-		      pte_off + vma_data_pages(vmf->vma) - vma_off) - 1;
++		      pte_off + nr_data_pages - vma_off) - 1;
+ 
+ 	if (pmd_none(*vmf->pmd)) {
+ 		vmf->prealloc_pte = pte_alloc_one(vmf->vma->vm_mm);
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -193,6 +193,12 @@
+ {
+ 	struct folio *src = arg;
+ 	DEFINE_FOLIO_VMA_WALK(pvmw, src, vma, addr, PVMW_SYNC | PVMW_MIGRATION);
++	bool bypass = false;
++
++	trace_android_vh_mm_remove_migration_pte_bypass(dst, vma, addr,
++							src, &bypass);
++	if (bypass)
++		return true;
+ 
+ 	while (page_vma_mapped_walk(&pvmw)) {
+ 		rmap_t rmap_flags = RMAP_NONE;
+@@ -1517,6 +1523,11 @@
+ 				  int reason)
+ {
+ 	int rc;
++	bool bypass = false;
++
++	trace_android_vh_mm_try_split_folio_bypass(folio, &bypass);
++	if (bypass)
++		return -EBUSY;
+ 
+ 	if (!folio_can_split(folio)) {
+ 		LIST_HEAD(head);
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -3509,6 +3509,8 @@
+ 		new_vma = vm_area_dup(vma);
+ 		if (!new_vma)
+ 			goto out;
++		/* Do not preserve padding flags on the new VMA */
++		vm_flags_clear(new_vma, VM_PAD_MASK);
+ 		new_vma->vm_start = addr;
+ 		new_vma->vm_end = addr + len;
+ 		new_vma->vm_pgoff = pgoff;
+--- a/mm/page-writeback.c
++++ b/mm/page-writeback.c
+@@ -3063,6 +3063,7 @@
+ 		zone_stat_mod_folio(folio, NR_ZONE_WRITE_PENDING, nr);
+ 	}
+ 	folio_memcg_unlock(folio);
++	trace_android_vh_folio_start_writeback(folio);
+ 	access_ret = arch_make_folio_accessible(folio);
+ 	/*
+ 	 * If writeback has been triggered on a page that cannot be made
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -1698,7 +1698,7 @@
+ 	page_table_check_alloc(page, order);
+ }
+ 
+-static void prep_new_page(struct page *page, unsigned int order, gfp_t gfp_flags,
++void prep_new_page(struct page *page, unsigned int order, gfp_t gfp_flags,
+ 							unsigned int alloc_flags)
+ {
+ 	post_alloc_hook(page, order, gfp_flags);
+@@ -1718,6 +1718,7 @@
+ 		clear_page_pfmemalloc(page);
+ 	trace_android_vh_test_clear_look_around_ref(page);
+ }
++EXPORT_SYMBOL_GPL(prep_new_page);
+ 
+ #ifdef CONFIG_TRANSPARENT_HUGEPAGE
+ void prep_new_hpage(struct page *page, gfp_t gfp_flags, unsigned int alloc_flags)
+@@ -2643,10 +2644,14 @@
+ 	unsigned long pfn = page_to_pfn(page);
+ 	int migratetype;
+ 	bool skip_free_unref_page = false;
++	bool skip_free_page = false;
+ 
+ 	if (!free_pages_prepare(page, order, FPI_NONE))
+ 		return;
+ 
++	trace_android_vh_free_page_bypass(page, order, &skip_free_page);
++	if (skip_free_page)
++		return;
+ 	/*
+ 	 * We only track unmovable, reclaimable, movable and if restrict cma
+ 	 * fallback flag is set, CMA on pcp lists.
+@@ -2659,6 +2664,13 @@
+ 	trace_android_vh_free_unref_page_bypass(page, order, migratetype, &skip_free_unref_page);
+ 	if (skip_free_unref_page)
+ 		return;
++#ifdef CONFIG_CMA
++	if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE) && unlikely(migratetype == MIGRATE_CMA &&
++	    order > PAGE_ALLOC_COSTLY_ORDER)) {
++		free_one_page(page_zone(page), page, pfn, order, FPI_NONE);
++		return;
++	}
++#endif
+ 	if (unlikely(migratetype > MIGRATE_RECLAIMABLE)) {
+ 		if (unlikely(is_migrate_isolate(migratetype))) {
+ 			free_one_page(page_zone(page), page, pfn, order, FPI_NONE);
+@@ -2697,11 +2709,17 @@
+ 		struct folio *folio = folios->folios[i];
+ 		unsigned long pfn = folio_pfn(folio);
+ 		unsigned int order = folio_order(folio);
++		bool skip_free_folio = false;
+ 
+ 		if (order > 0 && folio_test_large_rmappable(folio))
+ 			folio_unqueue_deferred_split(folio);
+ 		if (!free_pages_prepare(&folio->page, order, FPI_NONE))
+ 			continue;
++
++		trace_android_vh_free_folio_bypass(folio, order,
++				&skip_free_folio);
++		if (skip_free_folio)
++			continue;
+ 		/*
+ 		 * Free orders not handled on the PCP directly to the
+ 		 * allocator.
+@@ -2728,9 +2746,16 @@
+ 		folio->private = NULL;
+ 		migratetype = get_pfnblock_migratetype(&folio->page, pfn);
+ 
++#if defined(CONFIG_CMA) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
++		bool is_cma_thp = (migratetype == MIGRATE_CMA && order > PAGE_ALLOC_COSTLY_ORDER);
++#else
++		bool is_cma_thp = false;
++#endif
++
+ 		/* Different zone requires a different pcp lock */
+ 		if (zone != locked_zone ||
+-		    is_migrate_isolate(migratetype)) {
++		    is_migrate_isolate(migratetype) ||
++		    is_cma_thp) {
+ 			if (pcp) {
+ 				pcp_spin_unlock(pcp);
+ 				pcp_trylock_finish(UP_flags);
+@@ -2742,7 +2767,7 @@
+ 			 * Free isolated pages directly to the
+ 			 * allocator, see comment in free_unref_page.
+ 			 */
+-			if (is_migrate_isolate(migratetype)) {
++			if (is_migrate_isolate(migratetype) || is_cma_thp) {
+ 				free_one_page(zone, &folio->page, pfn,
+ 					      order, FPI_NONE);
+ 				continue;
+@@ -3103,8 +3128,13 @@
+ 	trace_android_vh_mm_customize_rmqueue(zone, order, &alloc_flags, &migratetype);
+ 
+ 	if (likely(pcp_allowed_order(order))) {
++		unsigned int pcp_alloc_flags = alloc_flags;
++
++		if (IS_ENABLED(CONFIG_CMA) && IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE) &&
++		    unlikely(order > PAGE_ALLOC_COSTLY_ORDER))
++			pcp_alloc_flags &= ~ALLOC_CMA;
+ 		page = rmqueue_pcplist(preferred_zone, zone, order,
+-				       migratetype, alloc_flags);
++				       migratetype, pcp_alloc_flags);
+ 		if (likely(page))
+ 			goto out;
+ 	}
+@@ -4177,8 +4207,10 @@
+ 	unsigned long pflags;
+ 	bool drained = false;
+ 	bool skip_pcp_drain = false;
++	u64 stime = 0;
+ 
+ 	trace_android_vh_mm_direct_reclaim_enter(order);
++	trace_android_vh_mm_direct_reclaim_start(&stime);
+ 	psi_memstall_enter(&pflags);
+ 	*did_some_progress = __perform_reclaim(gfp_mask, order, ac);
+ 	if (unlikely(!(*did_some_progress)))
+@@ -4205,6 +4237,7 @@
+ out:
+ 	psi_memstall_leave(&pflags);
+ 	trace_android_vh_mm_direct_reclaim_exit(*did_some_progress, retry_times);
++	trace_android_vh_mm_direct_reclaim_end(order, stime);
+ 	return page;
+ }
+ 
+--- a/mm/page_io.c
++++ b/mm/page_io.c
+@@ -380,14 +380,14 @@
+ 	VM_BUG_ON_PAGE(!PageSwapCache(page), page);
+ 	/*
+ 	 * ->flags can be updated non-atomicially (scan_swap_map_slots),
+-	 * but that will never affect SWP_FS_OPS, so the data_race
++	 * but that will never affect __SWP_WRITE_SYNCHRONOUS_IO, so the data_race
+ 	 * is safe.
+ 	 */
+ 	sis_flags = data_race(sis->flags);
+ 	trace_android_vh_swap_writepage(&sis_flags, page);
+ 	if (sis_flags & SWP_FS_OPS)
+ 		swap_writepage_fs(page, wbc);
+-	else if (sis_flags & SWP_SYNCHRONOUS_IO)
++	else if (sis_flags & __SWP_WRITE_SYNCHRONOUS_IO)
+ 		swap_writepage_bdev_sync(page, wbc, sis);
+ 	else
+ 		swap_writepage_bdev_async(page, wbc, sis);
+--- a/mm/pgsize_migration.c
++++ b/mm/pgsize_migration.c
+@@ -135,12 +135,59 @@
+ 	__vm_flags_mod(vma, nr_pages << VM_PAD_SHIFT, 0);
+ }
+ 
+-unsigned long vma_pad_pages(struct vm_area_struct *vma)
++/**
++ * __vma_pad_pages - Get the number of padding pages for a VMA.
++ * @vma: The VMA to check.
++ * @new: The new VMA if this is called during a split.
++ *
++ * This is an internal helper only meant to be used by split_pad_vma() to
++ * handle the case where the VMA bounds have already been updated. Other
++ * callers should use vma_pad_pages().
++ *
++ * During a VMA split, the original VMA's bounds (vm_start/vm_end) are updated
++ * before its padding flags are adjusted. This means that at the time of the
++ * split, vma_pages(vma) might be smaller than the number of padding pages
++ * stored in its flags.
++ *
++ * If @new is provided, it is assumed to be the other half of the split VMA,
++ * and its page count is added to @vma's to reconstruct the original total
++ * page count for the padding check.
++ *
++ * Returns: The number of padding pages, or 0 if padding is disabled or
++ * the VMA is inconsistent.
++ */
++static unsigned long __vma_pad_pages(struct vm_area_struct *vma,
++				     struct vm_area_struct *new)
+ {
++	unsigned long nr_pages;
++	unsigned long nr_pad;
++
+ 	if (!is_pgsize_migration_enabled())
+ 		return 0;
+ 
+-	return (vma->vm_flags & VM_PAD_MASK) >> VM_PAD_SHIFT;
++	nr_pad = (vma->vm_flags & VM_PAD_MASK) >> VM_PAD_SHIFT;
++	if (!nr_pad)
++		return 0;
++
++	nr_pages = vma_pages(vma);
++	if (new)
++		nr_pages += vma_pages(new);
++
++	/*
++	 * The number of padding pages should not exceed the total number of pages in
++	 * the VMA, but can be equal.
++	 *
++	 * See comment in split_pad_vma() for more details.
++	 */
++	if (WARN_ON(nr_pad > nr_pages))
++		return 0;
++
++	return nr_pad;
++}
++
++unsigned long vma_pad_pages(struct vm_area_struct *vma)
++{
++	return __vma_pad_pages(vma, NULL);
+ }
+ 
+ static __always_inline bool str_has_suffix(const char *str, const char *suffix)
+@@ -219,15 +266,23 @@
+ 		memset(buf, 0, bufsize);
+ 		path = d_path(&file->f_path, buf, bufsize);
+ 
++		if (IS_ERR(path)) {
++			pgmigration_err("Unable to parse filepath");
++			goto out;
++		}
++
+ 		/*
+ 		 * Depending on interpreter requested, valid paths could be any of:
+ 		 *   1. /system/bin/bootstrap/linker64
+ 		 *   2. /system/bin/linker64
+ 		 *   3. /apex/com.android.runtime/bin/linker64
+ 		 *
+-		 * Check the base name (linker64).
++		 * Check against absolute paths to ensure the dynamic loader
++		 * context is correctly identified.
+ 		 */
+-		if (!strcmp(kbasename(path), "linker64")) {
++		if (!strcmp(path, "/system/bin/bootstrap/linker64") ||
++		    !strcmp(path, "/system/bin/linker64") ||
++		    !strcmp(path, "/apex/com.android.runtime/bin/linker64")) {
+ 			vma_end_read(vma);
+ 			return true;
+ 		}
+@@ -271,6 +326,14 @@
+ 	if (start <= vma->vm_start || end != vma->vm_end)
+ 		return;
+ 
++	/*
++	 * The only valid usecase is for madvising MAP_PRIVATE ELF mappings.
++	 */
++	if (vma->vm_flags & VM_SHARED) {
++		pgmigration_err("Invalid attempt to madvise padding on MAP_SHARED vma");
++		return;
++	}
++
+ 	nr_pad_pages = (end - start) >> PAGE_SHIFT;
+ 
+ 	if (!nr_pad_pages || nr_pad_pages > VM_TOTAL_PAD_PAGES)
+@@ -391,7 +454,7 @@
+ void split_pad_vma(struct vm_area_struct *vma, struct vm_area_struct *new,
+ 		   unsigned long addr, int new_below)
+ {
+-	unsigned long nr_pad_pages = vma_pad_pages(vma);
++	unsigned long nr_pad_pages = __vma_pad_pages(vma, new);
+ 	unsigned long nr_vma2_pages;
+ 	struct vm_area_struct *first;
+ 	struct vm_area_struct *second;
+--- a/mm/readahead.c
++++ b/mm/readahead.c
+@@ -262,6 +262,7 @@
+ 		folio = filemap_alloc_folio(gfp_mask, 0);
+ 		if (!folio)
+ 			break;
++		trace_android_vh_readahead_add_folio(folio, mapping);
+ 		if (filemap_add_folio(mapping, folio, index + i,
+ 					gfp_mask) < 0) {
+ 			folio_put(folio);
+@@ -494,6 +495,7 @@
+ 	mark = round_down(mark, 1UL << order);
+ 	if (index == mark)
+ 		folio_set_readahead(folio);
++	trace_android_vh_readahead_add_folio(folio, ractl->mapping);
+ 	err = filemap_add_folio(ractl->mapping, folio, index, gfp);
+ 	if (err) {
+ 		folio_put(folio);
+@@ -829,6 +831,7 @@
+ 		folio = filemap_alloc_folio(gfp_mask, 0);
+ 		if (!folio)
+ 			return;
++		trace_android_vh_readahead_add_folio(folio, mapping);
+ 		if (filemap_add_folio(mapping, folio, index, gfp_mask) < 0) {
+ 			folio_put(folio);
+ 			return;
+@@ -856,6 +859,7 @@
+ 		folio = filemap_alloc_folio(gfp_mask, 0);
+ 		if (!folio)
+ 			return;
++		trace_android_vh_readahead_add_folio(folio, mapping);
+ 		if (filemap_add_folio(mapping, folio, index, gfp_mask) < 0) {
+ 			folio_put(folio);
+ 			return;
+--- a/mm/rmap.c
++++ b/mm/rmap.c
+@@ -1455,6 +1455,8 @@
+ 
+ 	VM_WARN_ON_FOLIO(folio_test_anon(folio), folio);
+ 
++	trace_android_vh_folio_add_file_rmap(folio, page, nr_pages, level);
++
+ 	nr = __folio_add_rmap(folio, page, nr_pages, level, &nr_pmdmapped);
+ 	if (nr_pmdmapped)
+ 		__lruvec_stat_mod_folio(folio, folio_test_swapbacked(folio) ?
+@@ -1590,6 +1592,7 @@
+ 	 * it's only reliable while mapped.
+ 	 */
+ 
++	trace_android_vh_folio_remove_rmap(folio, page, nr_pages, level);
+ 	munlock_vma_folio(folio, vma);
+ }
+ 
+@@ -2335,6 +2338,7 @@
+ 				set_src_usage(subpage, SRC_PAGE_MAPPED);
+ 			trace_set_migration_pte(address, pte_val(swp_pte),
+ 						compound_order(&folio->page));
++			trace_android_vh_mm_migrate_one_page(subpage, vma->vm_flags);
+ 			/*
+ 			 * No need to invalidate here it will synchronize on
+ 			 * against the special swap migration pte.
+--- a/mm/swap.c
++++ b/mm/swap.c
+@@ -992,6 +992,7 @@
+ 	for (i = 0, j = 0; i < folios->nr; i++) {
+ 		struct folio *folio = folios->folios[i];
+ 		unsigned int nr_refs = refs ? refs[i] : 1;
++		bool direct_free = false;
+ 
+ 		if (is_huge_zero_page(&folio->page))
+ 			continue;
+@@ -1008,9 +1009,22 @@
+ 			continue;
+ 		}
+ 
++		/*
++		 * The Venorhook name is too long, which will cause compilation
++		 * failures at locations where the vendor hook is used.
++		 */
++		trace_android_vh_folios_put_refs_direct_free_extent(folio, nr_refs,
++						&lruvec, flags, &direct_free);
++
++		trace_android_vh_folios_put_direct_free(folio, nr_refs,
++						&lruvec, flags, &direct_free);
++		if (direct_free)
++			goto try_to_free;
++
+ 		if (!folio_ref_sub_and_test(folio, nr_refs))
+ 			continue;
+ 
++try_to_free:
+ 		/* hugetlb has its own memcg */
+ 		if (folio_test_hugetlb(folio)) {
+ 			if (lruvec) {
+--- a/mm/swap_state.c
++++ b/mm/swap_state.c
+@@ -313,6 +313,7 @@
+ 	for (int i = 0; i < nr; i++) {
+ 		struct page *page = encoded_page_ptr(pages[i]);
+ 
++		trace_android_vh_free_pages_and_swap_cache(page_folio(page));
+ 		/*
+ 		 * Skip over the "nr_pages" entry. It's sufficient to call
+ 		 * free_swap_cache() only once per folio.
+@@ -428,6 +429,7 @@
+ 	struct folio *folio;
+ 	struct page *page;
+ 	void *shadow = NULL;
++	size_t count = 0;
+ 
+ 	*new_page_allocated = false;
+ 	si = get_swap_device(entry);
+@@ -436,6 +438,7 @@
+ 
+ 	for (;;) {
+ 		int err;
++		bool skip = false;
+ 		/*
+ 		 * First check the swap cache.  Since this is normally
+ 		 * called after swap_cache_get_folio() failed, re-calling
+@@ -486,6 +489,10 @@
+ 		 * __read_swap_cache_async(), which has set SWAP_HAS_CACHE
+ 		 * in swap_map, but not yet added its page to swap cache.
+ 		 */
++		trace_android_rvh_read_swap_cache_async_timeout(&count, &skip);
++		if (skip)
++			continue;
++
+ 		schedule_timeout_uninterruptible(1);
+ 	}
+ 
+--- a/mm/swapfile.c
++++ b/mm/swapfile.c
+@@ -50,6 +50,7 @@
+ #include "internal.h"
+ #include "swap.h"
+ #include <trace/hooks/swapfile.h>
++#include <trace/hooks/mm.h>
+ 
+ static bool swap_count_continued(struct swap_info_struct *, pgoff_t,
+ 				 unsigned char);
+@@ -3497,6 +3498,8 @@
+ 	if (p->bdev && bdev_synchronous(p->bdev))
+ 		p->flags |= SWP_SYNCHRONOUS_IO;
+ 
++	trace_android_vh_adjust_swap_info_flags(&p->flags);
++
+ 	if (p->bdev && bdev_nonrot(p->bdev)) {
+ 		int cpu, i;
+ 		unsigned long ci, nr_cluster;
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -2253,6 +2253,11 @@
+ 			folio_free_swap(folio);
+ 		VM_BUG_ON_FOLIO(folio_test_active(folio), folio);
+ 		if (!folio_test_mlocked(folio)) {
++			bool skip = false;
++
++			trace_android_vh_folio_skip_activate(folio, &skip);
++			if (skip)
++				goto keep_locked;
+ 			int type = folio_is_file_lru(folio);
+ 			folio_set_active(folio);
+ 			stat->nr_activate[type] += nr_pages;
+@@ -2539,6 +2544,7 @@
+ 
+ 	return ret;
+ }
++EXPORT_SYMBOL_GPL(folio_isolate_lru);
+ 
+ /*
+  * A direct reclaimer may isolate SWAP_CLUSTER_MAX pages from the LRU list and
+@@ -2870,10 +2876,15 @@
+ 			 * so we ignore them here.
+ 			 */
+ 			if ((vm_flags & VM_EXEC) && folio_is_file_lru(folio)) {
++				bool bypass = false;
++
+ 				trace_android_vh_folio_trylock_clear(folio);
+ 				nr_rotated += folio_nr_pages(folio);
+-				list_add(&folio->lru, &l_active);
+-				continue;
++				trace_android_vh_folio_trylock_clear_bypass(folio, &bypass);
++				if (!bypass) {
++					list_add(&folio->lru, &l_active);
++					continue;
++				}
+ 			}
+ 		}
+ 		trace_android_vh_folio_trylock_clear(folio);
+@@ -7374,6 +7385,7 @@
+ 
+ 	return nr_reclaimed;
+ }
++EXPORT_SYMBOL_GPL(try_to_free_pages);
+ 
+ #ifdef CONFIG_MEMCG
+ 
+@@ -7550,6 +7562,9 @@
+ 			mark = wmark_pages(zone, WMARK_PROMO);
+ 		else
+ 			mark = high_wmark_pages(zone);
++
++		trace_android_vh_mm_get_zone_mark(zone, &mark);
++
+ 		if (zone_watermark_ok_safe(zone, order, mark, highest_zoneidx))
+ 			return true;
+ 	}
+--- a/net/bluetooth/rfcomm/sock.c
++++ b/net/bluetooth/rfcomm/sock.c
+@@ -122,7 +122,7 @@
+ }
+ 
+ /* Find socket with channel and source bdaddr.
+- * Returns closest match.
++ * Returns closest match with an extra reference held.
+  */
+ static struct sock *rfcomm_get_sock_by_channel(int state, u8 channel, bdaddr_t *src)
+ {
+@@ -136,15 +136,25 @@
+ 
+ 		if (rfcomm_pi(sk)->channel == channel) {
+ 			/* Exact match. */
+-			if (!bacmp(&rfcomm_pi(sk)->src, src))
++			if (!bacmp(&rfcomm_pi(sk)->src, src)) {
++				sock_hold(sk);
+ 				break;
++			}
+ 
+ 			/* Closest match */
+-			if (!bacmp(&rfcomm_pi(sk)->src, BDADDR_ANY))
++			if (!bacmp(&rfcomm_pi(sk)->src, BDADDR_ANY)) {
++				if (sk1)
++					sock_put(sk1);
++
+ 				sk1 = sk;
++				sock_hold(sk1);
++			}
+ 		}
+ 	}
+ 
++	if (sk && sk1)
++		sock_put(sk1);
++
+ 	read_unlock(&rfcomm_sk_list.lock);
+ 
+ 	return sk ? sk : sk1;
+@@ -934,6 +944,7 @@
+ {
+ 	struct sock *sk, *parent;
+ 	bdaddr_t src, dst;
++	bool defer_setup = false;
+ 	int result = 0;
+ 
+ 	BT_DBG("session %p channel %d", s, channel);
+@@ -947,6 +958,11 @@
+ 
+ 	lock_sock(parent);
+ 
++	if (parent->sk_state != BT_LISTEN)
++		goto done;
++
++	defer_setup = test_bit(BT_SK_DEFER_SETUP, &bt_sk(parent)->flags);
++
+ 	/* Check for backlog size */
+ 	if (sk_acceptq_is_full(parent)) {
+ 		BT_DBG("backlog full %d", parent->sk_ack_backlog);
+@@ -974,9 +990,11 @@
+ done:
+ 	release_sock(parent);
+ 
+-	if (test_bit(BT_SK_DEFER_SETUP, &bt_sk(parent)->flags))
++	if (defer_setup)
+ 		parent->sk_state_change(parent);
+ 
++	sock_put(parent);
++
+ 	return result;
+ }
+ 
+--- a/net/core/gro.c
++++ b/net/core/gro.c
+@@ -216,16 +216,17 @@
+ 	p->data_len += len;
+ 	p->truesize += delta_truesize;
+ 	p->len += len;
++	skb_shinfo(p)->flags |= skbinfo->flags & SKBFL_SHARED_FRAG;
+ 	if (lp != p) {
+ 		lp->data_len += len;
+ 		lp->truesize += delta_truesize;
+ 		lp->len += len;
++		skb_shinfo(lp)->flags |= skbinfo->flags & SKBFL_SHARED_FRAG;
+ 	}
+ 	NAPI_GRO_CB(skb)->same_flow = 1;
+ 	return 0;
+ }
+ 
+-
+ static void napi_gro_complete(struct napi_struct *napi, struct sk_buff *skb)
+ {
+ 	struct packet_offload *ptype;
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -2061,6 +2061,7 @@
+ 			skb_frag_ref(skb, i);
+ 		}
+ 		skb_shinfo(n)->nr_frags = i;
++		skb_shinfo(n)->flags |= skb_shinfo(skb)->flags & SKBFL_SHARED_FRAG;
+ 	}
+ 
+ 	if (skb_has_frag_list(skb)) {
+@@ -4097,6 +4098,8 @@
+ 	tgt->ip_summed = CHECKSUM_PARTIAL;
+ 	skb->ip_summed = CHECKSUM_PARTIAL;
+ 
++	skb_shinfo(tgt)->flags |= skb_shinfo(skb)->flags & SKBFL_SHARED_FRAG;
++
+ 	skb_len_add(skb, -shiftlen);
+ 	skb_len_add(tgt, shiftlen);
+ 
+@@ -4667,7 +4670,8 @@
+ 		skb_copy_from_linear_data_offset(head_skb, offset,
+ 						 skb_put(nskb, hsize), hsize);
+ 
+-		skb_shinfo(nskb)->flags |= skb_shinfo(head_skb)->flags &
++		skb_shinfo(nskb)->flags |= (skb_shinfo(head_skb)->flags |
++					    skb_shinfo(frag_skb)->flags) &
+ 					   SKBFL_SHARED_FRAG;
+ 
+ 		if (skb_zerocopy_clone(nskb, frag_skb, GFP_ATOMIC))
+@@ -4684,6 +4688,9 @@
+ 				nfrags = skb_shinfo(list_skb)->nr_frags;
+ 				frag = skb_shinfo(list_skb)->frags;
+ 				frag_skb = list_skb;
++
++				skb_shinfo(nskb)->flags |= skb_shinfo(frag_skb)->flags & SKBFL_SHARED_FRAG;
++
+ 				if (!skb_headlen(list_skb)) {
+ 					BUG_ON(!nfrags);
+ 				} else {
+@@ -5833,6 +5840,8 @@
+ 	       from_shinfo->frags,
+ 	       from_shinfo->nr_frags * sizeof(skb_frag_t));
+ 	to_shinfo->nr_frags += from_shinfo->nr_frags;
++	if (from_shinfo->nr_frags)
++		to_shinfo->flags |= from_shinfo->flags & SKBFL_SHARED_FRAG;
+ 
+ 	if (!skb_cloned(from))
+ 		from_shinfo->nr_frags = 0;
+--- a/net/ipv4/esp4.c
++++ b/net/ipv4/esp4.c
+@@ -911,7 +911,8 @@
+ 			nfrags = 1;
+ 
+ 			goto skip_cow;
+-		} else if (!skb_has_frag_list(skb)) {
++		} else if (!skb_has_frag_list(skb) &&
++			   !skb_has_shared_frag(skb)) {
+ 			nfrags = skb_shinfo(skb)->nr_frags;
+ 			nfrags++;
+ 
+--- a/net/ipv4/ip_output.c
++++ b/net/ipv4/ip_output.c
+@@ -1230,6 +1230,8 @@
+ 			if (err < 0)
+ 				goto error;
+ 			copy = err;
++			if (!(flags & MSG_NO_SHARED_FRAGS))
++				skb_shinfo(skb)->flags |= SKBFL_SHARED_FRAG;
+ 			wmem_alloc_delta += copy;
+ 		} else if (!zc) {
+ 			int i = skb_shinfo(skb)->nr_frags;
+--- a/net/ipv4/tcp_output.c
++++ b/net/ipv4/tcp_output.c
+@@ -2367,6 +2367,7 @@
+ 			todo = min_t(int, skb_frag_size(fragfrom),
+ 				     probe_size - len);
+ 			len += todo;
++			skb_shinfo(to)->flags |= skb_shinfo(skb)->flags & SKBFL_SHARED_FRAG;
+ 			if (lastfrag &&
+ 			    skb_frag_page(fragfrom) == skb_frag_page(lastfrag) &&
+ 			    skb_frag_off(fragfrom) == skb_frag_off(lastfrag) +
+--- a/net/ipv6/esp6.c
++++ b/net/ipv6/esp6.c
+@@ -959,7 +959,8 @@
+ 			nfrags = 1;
+ 
+ 			goto skip_cow;
+-		} else if (!skb_has_frag_list(skb)) {
++		} else if (!skb_has_frag_list(skb) &&
++			   !skb_has_shared_frag(skb)) {
+ 			nfrags = skb_shinfo(skb)->nr_frags;
+ 			nfrags++;
+ 
+--- a/net/ipv6/ip6_output.c
++++ b/net/ipv6/ip6_output.c
+@@ -1822,6 +1822,8 @@
+ 			if (err < 0)
+ 				goto error;
+ 			copy = err;
++			if (!(flags & MSG_NO_SHARED_FRAGS))
++				skb_shinfo(skb)->flags |= SKBFL_SHARED_FRAG;
+ 			wmem_alloc_delta += copy;
+ 		} else if (!zc) {
+ 			int i = skb_shinfo(skb)->nr_frags;
+--- a/net/l2tp/l2tp_core.c
++++ b/net/l2tp/l2tp_core.c
+@@ -164,7 +164,7 @@
+ {
+ 	trace_free_session(session);
+ 	if (session->tunnel)
+-		l2tp_tunnel_dec_refcount(session->tunnel);
++		l2tp_tunnel_put(session->tunnel);
+ 	kfree(session);
+ }
+ 
+@@ -180,6 +180,20 @@
+ }
+ EXPORT_SYMBOL_GPL(l2tp_sk_to_tunnel);
+ 
++void l2tp_tunnel_put(struct l2tp_tunnel *tunnel)
++{
++	if (refcount_dec_and_test(&tunnel->ref_count))
++		l2tp_tunnel_free(tunnel);
++}
++EXPORT_SYMBOL_GPL(l2tp_tunnel_put);
++
++void l2tp_session_put(struct l2tp_session *session)
++{
++	if (refcount_dec_and_test(&session->ref_count))
++		l2tp_session_free(session);
++}
++EXPORT_SYMBOL_GPL(l2tp_session_put);
++
+ void l2tp_tunnel_inc_refcount(struct l2tp_tunnel *tunnel)
+ {
+ 	refcount_inc(&tunnel->ref_count);
+@@ -188,8 +202,7 @@
+ 
+ void l2tp_tunnel_dec_refcount(struct l2tp_tunnel *tunnel)
+ {
+-	if (refcount_dec_and_test(&tunnel->ref_count))
+-		l2tp_tunnel_free(tunnel);
++	l2tp_tunnel_put(tunnel);
+ }
+ EXPORT_SYMBOL_GPL(l2tp_tunnel_dec_refcount);
+ 
+@@ -201,8 +214,7 @@
+ 
+ void l2tp_session_dec_refcount(struct l2tp_session *session)
+ {
+-	if (refcount_dec_and_test(&session->ref_count))
+-		l2tp_session_free(session);
++	l2tp_session_put(session);
+ }
+ EXPORT_SYMBOL_GPL(l2tp_session_dec_refcount);
+ 
+@@ -325,7 +337,7 @@
+ 	for (hash = 0; hash < L2TP_HASH_SIZE_2; hash++) {
+ 		hlist_for_each_entry_rcu(session, &pn->l2tp_session_hlist[hash], global_hlist) {
+ 			if (!strcmp(session->ifname, ifname)) {
+-				l2tp_session_inc_refcount(session);
++				refcount_inc(&session->ref_count);
+ 				rcu_read_unlock_bh();
+ 
+ 				return session;
+@@ -379,12 +391,12 @@
+ 				goto err_tlock_pnlock;
+ 			}
+ 
+-		l2tp_tunnel_inc_refcount(tunnel);
++		refcount_inc(&tunnel->ref_count);
+ 		hlist_add_head_rcu(&session->global_hlist, g_head);
+ 
+ 		spin_unlock_bh(&pn->l2tp_session_hlist_lock);
+ 	} else {
+-		l2tp_tunnel_inc_refcount(tunnel);
++		refcount_inc(&tunnel->ref_count);
+ 	}
+ 
+ 	hlist_add_head_rcu(&session->hlist, head);
+@@ -863,7 +875,7 @@
+ 	session = l2tp_tunnel_get_session(tunnel, session_id);
+ 	if (!session || !session->recv_skb) {
+ 		if (session)
+-			l2tp_session_dec_refcount(session);
++			l2tp_session_put(session);
+ 
+ 		/* Not found? Pass to userspace to deal with */
+ 		pr_debug_ratelimited("%s: no session found (%u/%u). Passing up.\n",
+@@ -873,12 +885,12 @@
+ 
+ 	if (tunnel->version == L2TP_HDR_VER_3 &&
+ 	    l2tp_v3_ensure_opt_in_linear(session, skb, &ptr, &optr)) {
+-		l2tp_session_dec_refcount(session);
++		l2tp_session_put(session);
+ 		goto invalid;
+ 	}
+ 
+ 	l2tp_recv_common(session, skb, ptr, optr, hdrflags, length);
+-	l2tp_session_dec_refcount(session);
++	l2tp_session_put(session);
+ 
+ 	return 0;
+ 
+@@ -1267,10 +1279,10 @@
+ 
+ 	l2tp_tunnel_remove(tunnel->l2tp_net, tunnel);
+ 	/* drop initial ref */
+-	l2tp_tunnel_dec_refcount(tunnel);
++	l2tp_tunnel_put(tunnel);
+ 
+ 	/* drop workqueue ref */
+-	l2tp_tunnel_dec_refcount(tunnel);
++	l2tp_tunnel_put(tunnel);
+ }
+ 
+ /* Create a socket for the tunnel, if one isn't set up by
+@@ -1550,7 +1562,7 @@
+ {
+ 	if (!test_and_set_bit(0, &tunnel->dead)) {
+ 		trace_delete_tunnel(tunnel);
+-		l2tp_tunnel_inc_refcount(tunnel);
++		refcount_inc(&tunnel->ref_count);
+ 		queue_work(l2tp_wq, &tunnel->del_work);
+ 	}
+ }
+@@ -1567,7 +1579,7 @@
+ 	if (session->session_close)
+ 		(*session->session_close)(session);
+ 
+-	l2tp_session_dec_refcount(session);
++	l2tp_session_put(session);
+ }
+ EXPORT_SYMBOL_GPL(l2tp_session_delete);
+ 
+--- a/net/l2tp/l2tp_core.h
++++ b/net/l2tp/l2tp_core.h
+@@ -213,6 +213,9 @@
+ }
+ 
+ /* Tunnel and session refcounts */
++void l2tp_tunnel_put(struct l2tp_tunnel *tunnel);
++void l2tp_session_put(struct l2tp_session *session);
++/* ANDROID: Adding these back to protect the ABI */
+ void l2tp_tunnel_inc_refcount(struct l2tp_tunnel *tunnel);
+ void l2tp_tunnel_dec_refcount(struct l2tp_tunnel *tunnel);
+ void l2tp_session_inc_refcount(struct l2tp_session *session);
+--- a/net/l2tp/l2tp_debugfs.c
++++ b/net/l2tp/l2tp_debugfs.c
+@@ -44,7 +44,7 @@
+ {
+ 	/* Drop reference taken during previous invocation */
+ 	if (pd->tunnel)
+-		l2tp_tunnel_dec_refcount(pd->tunnel);
++		l2tp_tunnel_put(pd->tunnel);
+ 
+ 	pd->tunnel = l2tp_tunnel_get_nth(pd->net, pd->tunnel_idx);
+ 	pd->tunnel_idx++;
+@@ -54,7 +54,7 @@
+ {
+ 	/* Drop reference taken during previous invocation */
+ 	if (pd->session)
+-		l2tp_session_dec_refcount(pd->session);
++		l2tp_session_put(pd->session);
+ 
+ 	pd->session = l2tp_session_get_nth(pd->tunnel, pd->session_idx);
+ 	pd->session_idx++;
+@@ -109,11 +109,11 @@
+ 	 * or l2tp_dfs_next_tunnel().
+ 	 */
+ 	if (pd->session) {
+-		l2tp_session_dec_refcount(pd->session);
++		l2tp_session_put(pd->session);
+ 		pd->session = NULL;
+ 	}
+ 	if (pd->tunnel) {
+-		l2tp_tunnel_dec_refcount(pd->tunnel);
++		l2tp_tunnel_put(pd->tunnel);
+ 		pd->tunnel = NULL;
+ 	}
+ }
+--- a/net/l2tp/l2tp_eth.c
++++ b/net/l2tp/l2tp_eth.c
+@@ -293,7 +293,7 @@
+ 
+ 	spriv = l2tp_session_priv(session);
+ 
+-	l2tp_session_inc_refcount(session);
++	refcount_inc(&session->ref_count);
+ 
+ 	rtnl_lock();
+ 
+@@ -311,7 +311,7 @@
+ 	if (rc < 0) {
+ 		rtnl_unlock();
+ 		l2tp_session_delete(session);
+-		l2tp_session_dec_refcount(session);
++		l2tp_session_put(session);
+ 		free_netdev(dev);
+ 
+ 		return rc;
+@@ -322,14 +322,14 @@
+ 
+ 	rtnl_unlock();
+ 
+-	l2tp_session_dec_refcount(session);
++	l2tp_session_put(session);
+ 
+ 	__module_get(THIS_MODULE);
+ 
+ 	return 0;
+ 
+ err_sess_dev:
+-	l2tp_session_dec_refcount(session);
++	l2tp_session_put(session);
+ 	free_netdev(dev);
+ err_sess:
+ 	kfree(session);
+--- a/net/l2tp/l2tp_ip.c
++++ b/net/l2tp/l2tp_ip.c
+@@ -152,7 +152,7 @@
+ 		goto discard_sess;
+ 
+ 	l2tp_recv_common(session, skb, ptr, optr, 0, skb->len);
+-	l2tp_session_dec_refcount(session);
++	l2tp_session_put(session);
+ 
+ 	return 0;
+ 
+@@ -185,7 +185,7 @@
+ 	return sk_receive_skb(sk, skb, 1);
+ 
+ discard_sess:
+-	l2tp_session_dec_refcount(session);
++	l2tp_session_put(session);
+ 	goto discard;
+ 
+ discard_put:
+--- a/net/l2tp/l2tp_ip6.c
++++ b/net/l2tp/l2tp_ip6.c
+@@ -162,7 +162,7 @@
+ 		goto discard_sess;
+ 
+ 	l2tp_recv_common(session, skb, ptr, optr, 0, skb->len);
+-	l2tp_session_dec_refcount(session);
++	l2tp_session_put(session);
+ 
+ 	return 0;
+ 
+@@ -195,7 +195,7 @@
+ 	return sk_receive_skb(sk, skb, 1);
+ 
+ discard_sess:
+-	l2tp_session_dec_refcount(session);
++	l2tp_session_put(session);
+ 	goto discard;
+ 
+ discard_put:
+--- a/net/l2tp/l2tp_netlink.c
++++ b/net/l2tp/l2tp_netlink.c
+@@ -62,7 +62,7 @@
+ 		tunnel = l2tp_tunnel_get(net, tunnel_id);
+ 		if (tunnel) {
+ 			session = l2tp_tunnel_get_session(tunnel, session_id);
+-			l2tp_tunnel_dec_refcount(tunnel);
++			l2tp_tunnel_put(tunnel);
+ 		}
+ 	}
+ 
+@@ -241,7 +241,7 @@
+ 	if (ret < 0)
+ 		goto out;
+ 
+-	l2tp_tunnel_inc_refcount(tunnel);
++	refcount_inc(&tunnel->ref_count);
+ 	ret = l2tp_tunnel_register(tunnel, net, &cfg);
+ 	if (ret < 0) {
+ 		kfree(tunnel);
+@@ -249,7 +249,7 @@
+ 	}
+ 	ret = l2tp_tunnel_notify(&l2tp_nl_family, info, tunnel,
+ 				 L2TP_CMD_TUNNEL_CREATE);
+-	l2tp_tunnel_dec_refcount(tunnel);
++	l2tp_tunnel_put(tunnel);
+ 
+ out:
+ 	return ret;
+@@ -279,7 +279,7 @@
+ 
+ 	l2tp_tunnel_delete(tunnel);
+ 
+-	l2tp_tunnel_dec_refcount(tunnel);
++	l2tp_tunnel_put(tunnel);
+ 
+ out:
+ 	return ret;
+@@ -307,7 +307,7 @@
+ 	ret = l2tp_tunnel_notify(&l2tp_nl_family, info,
+ 				 tunnel, L2TP_CMD_TUNNEL_MODIFY);
+ 
+-	l2tp_tunnel_dec_refcount(tunnel);
++	l2tp_tunnel_put(tunnel);
+ 
+ out:
+ 	return ret;
+@@ -478,12 +478,12 @@
+ 	if (ret < 0)
+ 		goto err_nlmsg_tunnel;
+ 
+-	l2tp_tunnel_dec_refcount(tunnel);
++	l2tp_tunnel_put(tunnel);
+ 
+ 	return genlmsg_unicast(net, msg, info->snd_portid);
+ 
+ err_nlmsg_tunnel:
+-	l2tp_tunnel_dec_refcount(tunnel);
++	l2tp_tunnel_put(tunnel);
+ err_nlmsg:
+ 	nlmsg_free(msg);
+ err:
+@@ -504,10 +504,10 @@
+ 		if (l2tp_nl_tunnel_send(skb, NETLINK_CB(cb->skb).portid,
+ 					cb->nlh->nlmsg_seq, NLM_F_MULTI,
+ 					tunnel, L2TP_CMD_TUNNEL_GET) < 0) {
+-			l2tp_tunnel_dec_refcount(tunnel);
++			l2tp_tunnel_put(tunnel);
+ 			goto out;
+ 		}
+-		l2tp_tunnel_dec_refcount(tunnel);
++		l2tp_tunnel_put(tunnel);
+ 
+ 		ti++;
+ 	}
+@@ -639,12 +639,12 @@
+ 		if (session) {
+ 			ret = l2tp_session_notify(&l2tp_nl_family, info, session,
+ 						  L2TP_CMD_SESSION_CREATE);
+-			l2tp_session_dec_refcount(session);
++			l2tp_session_put(session);
+ 		}
+ 	}
+ 
+ out_tunnel:
+-	l2tp_tunnel_dec_refcount(tunnel);
++	l2tp_tunnel_put(tunnel);
+ out:
+ 	return ret;
+ }
+@@ -669,7 +669,7 @@
+ 		if (l2tp_nl_cmd_ops[pw_type] && l2tp_nl_cmd_ops[pw_type]->session_delete)
+ 			l2tp_nl_cmd_ops[pw_type]->session_delete(session);
+ 
+-	l2tp_session_dec_refcount(session);
++	l2tp_session_put(session);
+ 
+ out:
+ 	return ret;
+@@ -703,7 +703,7 @@
+ 	ret = l2tp_session_notify(&l2tp_nl_family, info,
+ 				  session, L2TP_CMD_SESSION_MODIFY);
+ 
+-	l2tp_session_dec_refcount(session);
++	l2tp_session_put(session);
+ 
+ out:
+ 	return ret;
+@@ -814,14 +814,14 @@
+ 
+ 	ret = genlmsg_unicast(genl_info_net(info), msg, info->snd_portid);
+ 
+-	l2tp_session_dec_refcount(session);
++	l2tp_session_put(session);
+ 
+ 	return ret;
+ 
+ err_ref_msg:
+ 	nlmsg_free(msg);
+ err_ref:
+-	l2tp_session_dec_refcount(session);
++	l2tp_session_put(session);
+ err:
+ 	return ret;
+ }
+@@ -844,7 +844,7 @@
+ 		session = l2tp_session_get_nth(tunnel, si);
+ 		if (!session) {
+ 			ti++;
+-			l2tp_tunnel_dec_refcount(tunnel);
++			l2tp_tunnel_put(tunnel);
+ 			tunnel = NULL;
+ 			si = 0;
+ 			continue;
+@@ -853,11 +853,11 @@
+ 		if (l2tp_nl_session_send(skb, NETLINK_CB(cb->skb).portid,
+ 					 cb->nlh->nlmsg_seq, NLM_F_MULTI,
+ 					 session, L2TP_CMD_SESSION_GET) < 0) {
+-			l2tp_session_dec_refcount(session);
+-			l2tp_tunnel_dec_refcount(tunnel);
++			l2tp_session_put(session);
++			l2tp_tunnel_put(tunnel);
+ 			break;
+ 		}
+-		l2tp_session_dec_refcount(session);
++		l2tp_session_put(session);
+ 
+ 		si++;
+ 	}
+--- a/net/l2tp/l2tp_ppp.c
++++ b/net/l2tp/l2tp_ppp.c
+@@ -415,7 +415,7 @@
+ 		sk->sk_user_data = NULL;
+ 		if (WARN_ON(session->magic != L2TP_SESSION_MAGIC))
+ 			return;
+-		l2tp_session_dec_refcount(session);
++		l2tp_session_put(session);
+ 	}
+ }
+ 
+@@ -685,7 +685,7 @@
+ 			if (error < 0)
+ 				return ERR_PTR(error);
+ 
+-			l2tp_tunnel_inc_refcount(tunnel);
++			refcount_inc(&tunnel->ref_count);
+ 			error = l2tp_tunnel_register(tunnel, net, &tcfg);
+ 			if (error < 0) {
+ 				kfree(tunnel);
+@@ -701,7 +701,7 @@
+ 
+ 		/* Error if socket is not prepped */
+ 		if (!tunnel->sock) {
+-			l2tp_tunnel_dec_refcount(tunnel);
++			l2tp_tunnel_put(tunnel);
+ 			return ERR_PTR(-ENOENT);
+ 		}
+ 	}
+@@ -788,7 +788,7 @@
+ 
+ 		pppol2tp_session_init(session);
+ 		ps = l2tp_session_priv(session);
+-		l2tp_session_inc_refcount(session);
++		refcount_inc(&session->ref_count);
+ 
+ 		mutex_lock(&ps->sk_lock);
+ 		error = l2tp_session_register(session, tunnel);
+@@ -849,8 +849,8 @@
+ 			l2tp_tunnel_delete(tunnel);
+ 	}
+ 	if (drop_refcnt)
+-		l2tp_session_dec_refcount(session);
+-	l2tp_tunnel_dec_refcount(tunnel);
++		l2tp_session_put(session);
++	l2tp_tunnel_put(tunnel);
+ 	release_sock(sk);
+ 
+ 	return error;
+@@ -1050,12 +1050,12 @@
+ 		return -EBADR;
+ 
+ 	if (session->pwtype != L2TP_PWTYPE_PPP) {
+-		l2tp_session_dec_refcount(session);
++		l2tp_session_put(session);
+ 		return -EBADR;
+ 	}
+ 
+ 	pppol2tp_copy_stats(stats, &session->stats);
+-	l2tp_session_dec_refcount(session);
++	l2tp_session_put(session);
+ 
+ 	return 0;
+ }
+@@ -1065,64 +1065,76 @@
+ {
+ 	struct pppol2tp_ioc_stats stats;
+ 	struct l2tp_session *session;
++	int err = 0;
++
++	session = pppol2tp_sock_to_session(sock->sk);
+ 
++	/* Validate session presence and magic integrity ONLY for commands
++	 * that belong to L2TP and require a valid session.
++	 */
+ 	switch (cmd) {
+ 	case PPPIOCGMRU:
+ 	case PPPIOCGFLAGS:
+-		session = sock->sk->sk_user_data;
++	case PPPIOCSMRU:
++	case PPPIOCSFLAGS:
++	case PPPIOCGL2TPSTATS:
+ 		if (!session)
+ 			return -ENOTCONN;
+ 
+-		if (WARN_ON(session->magic != L2TP_SESSION_MAGIC))
++		if (session->magic != L2TP_SESSION_MAGIC) {
++			l2tp_session_put(session);
+ 			return -EBADF;
++		}
++		break;
++	default:
++		break;
++	}
+ 
++	switch (cmd) {
++	case PPPIOCGMRU:
++	case PPPIOCGFLAGS:
+ 		/* Not defined for tunnels */
+-		if (!session->session_id && !session->peer_session_id)
+-			return -ENOSYS;
++		if (!session->session_id && !session->peer_session_id) {
++			err = -ENOSYS;
++			break;
++		}
+ 
+-		if (put_user(0, (int __user *)arg))
+-			return -EFAULT;
++		if (put_user(0, (int __user *)arg)) {
++			err = -EFAULT;
++			break;
++		}
+ 		break;
+ 
+ 	case PPPIOCSMRU:
+ 	case PPPIOCSFLAGS:
+-		session = sock->sk->sk_user_data;
+-		if (!session)
+-			return -ENOTCONN;
+-
+-		if (WARN_ON(session->magic != L2TP_SESSION_MAGIC))
+-			return -EBADF;
+-
+ 		/* Not defined for tunnels */
+-		if (!session->session_id && !session->peer_session_id)
+-			return -ENOSYS;
++		if (!session->session_id && !session->peer_session_id) {
++			err = -ENOSYS;
++			break;
++		}
+ 
+-		if (!access_ok((int __user *)arg, sizeof(int)))
+-			return -EFAULT;
++		if (!access_ok((int __user *)arg, sizeof(int))) {
++			err = -EFAULT;
++			break;
++		}
+ 		break;
+ 
+ 	case PPPIOCGL2TPSTATS:
+-		session = sock->sk->sk_user_data;
+-		if (!session)
+-			return -ENOTCONN;
+-
+-		if (WARN_ON(session->magic != L2TP_SESSION_MAGIC))
+-			return -EBADF;
+-
+ 		/* Session 0 represents the parent tunnel */
+ 		if (!session->session_id && !session->peer_session_id) {
+ 			u32 session_id;
+-			int err;
+ 
+ 			if (copy_from_user(&stats, (void __user *)arg,
+-					   sizeof(stats)))
+-				return -EFAULT;
++					   sizeof(stats))) {
++				err = -EFAULT;
++				break;
++			}
+ 
+ 			session_id = stats.session_id;
+ 			err = pppol2tp_tunnel_copy_stats(&stats,
+ 							 session->tunnel);
+ 			if (err < 0)
+-				return err;
++				break;
+ 
+ 			stats.session_id = session_id;
+ 		} else {
+@@ -1132,15 +1144,21 @@
+ 		stats.tunnel_id = session->tunnel->tunnel_id;
+ 		stats.using_ipsec = l2tp_tunnel_uses_xfrm(session->tunnel);
+ 
+-		if (copy_to_user((void __user *)arg, &stats, sizeof(stats)))
+-			return -EFAULT;
++		if (copy_to_user((void __user *)arg, &stats, sizeof(stats))) {
++			err = -EFAULT;
++			break;
++		}
+ 		break;
+ 
+ 	default:
+-		return -ENOIOCTLCMD;
++		err = -ENOIOCTLCMD;
++		break;
+ 	}
+ 
+-	return 0;
++	if (session)
++		l2tp_session_put(session);
++
++	return err;
+ }
+ 
+ /*****************************************************************************
+@@ -1420,7 +1438,7 @@
+ {
+ 	/* Drop reference taken during previous invocation */
+ 	if (pd->tunnel)
+-		l2tp_tunnel_dec_refcount(pd->tunnel);
++		l2tp_tunnel_put(pd->tunnel);
+ 
+ 	for (;;) {
+ 		pd->tunnel = l2tp_tunnel_get_nth(net, pd->tunnel_idx);
+@@ -1430,7 +1448,7 @@
+ 		if (!pd->tunnel || pd->tunnel->version == 2)
+ 			return;
+ 
+-		l2tp_tunnel_dec_refcount(pd->tunnel);
++		l2tp_tunnel_put(pd->tunnel);
+ 	}
+ }
+ 
+@@ -1438,7 +1456,7 @@
+ {
+ 	/* Drop reference taken during previous invocation */
+ 	if (pd->session)
+-		l2tp_session_dec_refcount(pd->session);
++		l2tp_session_put(pd->session);
+ 
+ 	pd->session = l2tp_session_get_nth(pd->tunnel, pd->session_idx);
+ 	pd->session_idx++;
+@@ -1496,11 +1514,11 @@
+ 	 * or pppol2tp_next_tunnel().
+ 	 */
+ 	if (pd->session) {
+-		l2tp_session_dec_refcount(pd->session);
++		l2tp_session_put(pd->session);
+ 		pd->session = NULL;
+ 	}
+ 	if (pd->tunnel) {
+-		l2tp_tunnel_dec_refcount(pd->tunnel);
++		l2tp_tunnel_put(pd->tunnel);
+ 		pd->tunnel = NULL;
+ 	}
+ }
+--- a/net/nfc/llcp_core.c
++++ b/net/nfc/llcp_core.c
+@@ -1087,6 +1087,7 @@
+ 	if (sk->sk_state == LLCP_CLOSED) {
+ 		release_sock(sk);
+ 		nfc_llcp_sock_put(llcp_sock);
++		return;
+ 	}
+ 
+ 	/* Pass the payload upstream */
+@@ -1178,6 +1179,7 @@
+ 	if (sk->sk_state == LLCP_CLOSED) {
+ 		release_sock(sk);
+ 		nfc_llcp_sock_put(llcp_sock);
++		return;
+ 	}
+ 
+ 	if (sk->sk_state == LLCP_CONNECTED) {
+@@ -1212,6 +1214,15 @@
+ 
+ 	sk = &llcp_sock->sk;
+ 
++	lock_sock(sk);
++
++	/* Check if socket was destroyed whilst waiting for the lock */
++	if (!sk_hashed(sk)) {
++		release_sock(sk);
++		nfc_llcp_sock_put(llcp_sock);
++		return;
++	}
++
+ 	/* Unlink from connecting and link to the client array */
+ 	nfc_llcp_sock_unlink(&local->connecting_sockets, sk);
+ 	nfc_llcp_sock_link(&local->sockets, sk);
+@@ -1223,6 +1234,8 @@
+ 	sk->sk_state = LLCP_CONNECTED;
+ 	sk->sk_state_change(sk);
+ 
++	release_sock(sk);
++
+ 	nfc_llcp_sock_put(llcp_sock);
+ }
+ 
+--- a/net/nfc/llcp_sock.c
++++ b/net/nfc/llcp_sock.c
+@@ -633,6 +633,8 @@
+ 
+ 	if (sock->type == SOCK_RAW)
+ 		nfc_llcp_sock_unlink(&local->raw_sockets, sk);
++	else if (sk->sk_state == LLCP_CONNECTING)
++		nfc_llcp_sock_unlink(&local->connecting_sockets, sk);
+ 	else
+ 		nfc_llcp_sock_unlink(&local->sockets, sk);
+ 
+--- a/net/tipc/msg.c
++++ b/net/tipc/msg.c
+@@ -177,8 +177,20 @@
+ 
+ 	if (fragid == LAST_FRAGMENT) {
+ 		TIPC_SKB_CB(head)->validated = 0;
+-		if (unlikely(!tipc_msg_validate(&head)))
++
++		/* If the reassembled skb has been freed in
++		 * tipc_msg_validate() because of an invalid truesize,
++		 * then head will point to a newly allocated reassembled
++		 * skb, while *headbuf points to freed reassembled skb.
++		 * In such cases, correct *headbuf for freeing the newly
++		 * allocated reassembled skb later.
++		 */
++		if (unlikely(!tipc_msg_validate(&head))) {
++			if (head != *headbuf)
++				*headbuf = head;
+ 			goto err;
++		}
++
+ 		*buf = head;
+ 		TIPC_SKB_CB(head)->tail = NULL;
+ 		*headbuf = NULL;
