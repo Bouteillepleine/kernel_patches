@@ -252,6 +252,8 @@ jobs:
               gfam ghost_open.patch ghost_open.patch
               gfam ghost_build_integration.patch ghost_build_integration.patch
             else
+              # still fetch their files, the 6.18 step below reads them
+              if [ "$kv" = 6.18 ]; then for g in "$KP"/_ghost/*.patch; do gfetch "$(basename "$g")"; done; fi
               echo "::warning::$name @ ${rev:0:8}: no _ghost variant map for k=$kv - _ghost not checked on this tree"
               row="$row skip:ghost"
             fi
