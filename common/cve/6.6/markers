@@ -2,3 +2,4 @@
 0903-CVE-2025-38236|net/unix/af_unix.c|fixed|consume_skb\(read_skb\)
 0917-CVE-2026-99491|drivers/hid/wacom_wac.c|fixed|wacom_report_touch_mute\(
 0918-CVE-2026-99490|drivers/hid/wacom_wac.c|fixed|pen = rcu_dereference\(wacom->shared->pen\)
+0026-CVE-2026-53163|kernel/locking/rtmutex.c|fixed|never enqueued
