@@ -432,6 +432,7 @@ jobs:
             # setxattr(security.selinux) uncovered there while the README listed
             # the gap as 5.10/5.15/6.1 only.
             6.6)  REQ_ATTR=hide_selinux_attr_6_6.patch ;;
+            5.10|5.15|6.1) REQ_ATTR=hide_selinux_attr_5_10.patch ;;
             *)    REQ_ATTR=hide_selinux_attr.patch ;;
           esac
           patch -p1 -F0 < "$P/_hook/$REQ_ATTR"; echo "attr: $REQ_ATTR"

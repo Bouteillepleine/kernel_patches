@@ -214,7 +214,7 @@ jobs:
                 [ -s "$d/$f" ] || missing=1
               done
               if [ "$missing" = 1 ]; then row="$row n/a:$(basename "$p")"; continue; fi
-              if (cd "$d" && patch -p1 --forward --dry-run < "$KP/$p" >/dev/null 2>&1); then
+              if (cd "$d" && patch -p1 -F0 --forward --dry-run < "$KP/$p" >/dev/null 2>&1); then
                 row="$row ok"
               else
                 row="$row ***$(basename "$p")***"; bad=1
