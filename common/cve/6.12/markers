@@ -2,3 +2,4 @@
 0012-CVE-2026-64469|drivers/android/binder.c|fixed|^\ttarget_proc = t->to_proc;$
 0914-CVE-2026-99491|drivers/hid/wacom_wac.c|fixed|wacom_report_touch_mute\(
 0915-CVE-2026-99490|drivers/hid/wacom_wac.c|fixed|pen = rcu_dereference\(wacom->shared->pen\)
+0010-CVE-2026-23394|net/unix/garbage.c|fixed|^void unix_peek_fpl\(
