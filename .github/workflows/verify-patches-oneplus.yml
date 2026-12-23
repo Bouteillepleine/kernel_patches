@@ -55,6 +55,7 @@ jobs:
       - name: Collect every (tree, revision) the fleet pins
         run: |
           set -euo pipefail
+          . scripts/ci_download.sh
           mkdir -p .verify
           # Manifests live in the builder repo. Two shapes appear: a project with
           # path="kernel_platform/common" (Qualcomm), and a project carrying
@@ -78,7 +79,9 @@ jobs:
           }
           : > .verify/pairs.raw
           while read -r u; do
-            m=$(curl -sfL "$u") || continue
+            code=$(dl "$u" .verify/m.xml)
+            [ "$code" = 200 ] || { echo "::error::HTTP $code for manifest ${u##*/}"; exit 1; }
+            m=$(cat .verify/m.xml)
             printf '%s\n' "$m" | grep 'path="kernel_platform/common"' | head -1 \
               | sed -nE 's/.*name="([^"]+)".*revision="([^"]+)".*/\1 \2/p' >> .verify/pairs.raw || true
             printf '%s\n' "$m" | grep -B1 'linkfile dest="kernel_platform/common"' | grep '<project' \
@@ -91,6 +94,7 @@ jobs:
       - name: Dry-run every patch against every tree
         run: |
           set -uo pipefail
+          . scripts/ci_download.sh
           KP="$PWD/common"
           OV="$PWD/oneplus/module_overlay"
           fails=0; checked=0; skipped=0; neterr=0
@@ -119,7 +123,7 @@ jobs:
               kernel/common) url="https://android.googlesource.com/kernel/common/+/$rev/$1?format=TEXT" ;;
               *) url="https://raw.githubusercontent.com/OnePlusOSS/$name/$rev/$1" ;;
             esac
-            code=$(curl -sL --retry 3 -w '%{http_code}' -o "$2.dl" "$url") || code=000
+            code=$(dl "$url" "$2.dl")
             case "$code" in
               200)
                 if [ "$name" = kernel/common ]; then base64 -d < "$2.dl" > "$2"; else cp "$2.dl" "$2"; fi ;;
