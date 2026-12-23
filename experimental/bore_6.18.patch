@@ -280,7 +280,7 @@ new file mode 100644
 index 000000000..86c35aa46
 --- /dev/null
 +++ b/kernel/sched/bore.c
-@@ -0,0 +1,587 @@
+@@ -0,0 +1,589 @@
 +/*
 + *  Burst-Oriented Response Enhancer (BORE) CPU Scheduler
 + *  Copyright (C) 2021-2025 Masahito Suzuki <firelzrd@gmail.com>
@@ -623,6 +623,8 @@ index 000000000..86c35aa46
 +	struct bore_ctx *ctx = p_bore(p);
 +
 +	if (unlikely(!ctx)) {
++		/* the score restarts at 0, so drop the weight copied from the parent */
++		set_load_weight(p, false);
 +		ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 +		if (unlikely(!ctx)) return;
 +		p_bore(p) = ctx;
