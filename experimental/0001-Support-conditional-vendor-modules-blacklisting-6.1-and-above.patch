@@ -30,7 +30,7 @@ diff --git a/kernel/module/main.c b/kernel/module/main.c
 index ddd1240..9459619 100644
 --- a/kernel/module/main.c
 +++ b/kernel/module/main.c
-@@ -63,6 +63,35 @@
+@@ -63,6 +63,37 @@
  #undef CREATE_TRACE_POINTS
  #include <trace/hooks/module.h>
  
@@ -51,7 +51,9 @@ index ddd1240..9459619 100644
 +	if (!mode)
 +		return 0;
 +
-+	if (strcmp(mode, "normal") == 0 || strcmp(mode, "reboot") == 0) {
++	if (!strcmp(mode, "normal") || !strcmp(mode, "reboot") ||
++	    !strcmp(mode, "rtc") || !strcmp(mode, "alarm") || !strcmp(mode, "smpl") ||
++	    !strcmp(mode, "kernel") || !strcmp(mode, "modem") || !strcmp(mode, "android")) {
 +		pr_info("Oplus Boot Mode: Standard state (%s). Debloater remains ACTIVE.\n", mode);
 +	} else {
 +		pr_info("Oplus Boot Mode: Non Standard detected (%s). Disabling module debloater.\n", mode);

@@ -123,7 +123,7 @@ def route(v, socs, branches):
         if full in ('6.1.57', '6.1.75'):
             return None
         return 'adios_ioscheduler_6.1.patch'
-    if k in ('5.10', '5.15', '6.6', '6.12'):
+    if k in ('5.10', '5.15', '6.6', '6.12', '6.18'):
         return f'adios_ioscheduler_{k}.patch'
     return None
 
@@ -145,9 +145,10 @@ def apply_check(t, patch_file):
         if out.returncode != 0 or 'FAILED' in out.stdout:
             return {'apply': 'rejects'}, drift
         res = {}
-        get_default = body_of(open(os.path.join(d, 'block/elevator.c')).read(), 'elevator_get_default')
+        elv = open(os.path.join(d, 'block/elevator.c')).read()
+        get_default = body_of(elv, 'elevator_get_default') or body_of(elv, 'elevator_set_default')
         if not all(s in get_default for s in ('CONFIG_MQ_IOSCHED_DEFAULT_ADIOS', '"adios"', 'mq-deadline')):
-            res['hook placement'] = 'not inside elevator_get_default()'
+            res['hook placement'] = 'not inside the default elevator function'
         mk = open(os.path.join(d, 'block/Makefile')).read()
         kc = open(os.path.join(d, 'block/Kconfig.iosched')).read()
         if 'adios.o' not in mk or 'config MQ_IOSCHED_ADIOS\n' not in kc or 'config MQ_IOSCHED_DEFAULT_ADIOS\n' not in kc:
@@ -258,8 +259,10 @@ def compat_check(t, v, g):
     need('limit_depth', ('blk_opf_t' in sig('limit_depth')) == (v >= g['blk_opf_t']), sig('limit_depth'))
     need('bio_merge', sig('bio_merge').startswith('struct request_queue'), sig('bio_merge'))
     need('prepare_request', sig('prepare_request') == 'struct request *', sig('prepare_request'))
-    need('init_sched', sig('init_sched').replace(' ', '') == 'structrequest_queue*,structelevator_type*', sig('init_sched'))
-    need('depth_updated', sig('depth_updated').replace(' ', '') == 'structblk_mq_hw_ctx*', sig('depth_updated'))
+    want = 'elevator_queue' if v >= (6, 16, 4) else 'elevator_type'
+    need('init_sched', sig('init_sched').replace(' ', '') == f'structrequest_queue*,struct{want}*', sig('init_sched'))
+    want = 'request_queue' if v >= (6, 17, 3) else 'blk_mq_hw_ctx'
+    need('depth_updated', sig('depth_updated').replace(' ', '') == f'struct{want}*', sig('depth_updated'))
     need('completed_request', sig('completed_request').replace(' ', '') == 'structrequest*,u64', sig('completed_request'))
     return bad
 
@@ -282,6 +285,7 @@ def main():
         list(ex.map(lambda j: fetch(a.work, *j), [(k, p) for k in trees for p in FILES]))
 
     rows, failed = [], 0
+    skipped = 0
     for key, e in trees.items():
         t = Tree(a.work, key)
         missing = [p for p in REQUIRED if not os.path.exists(os.path.join(t.dir, p))]
@@ -291,6 +295,11 @@ def main():
         v = t.version()
         patch = route(v, sorted(e['socs']), sorted(e['branches']))
         if patch is None:
+            own = f'adios_ioscheduler_{v[0]}.{v[1]}.patch'
+            if v[:2] != (6, 1) and os.path.exists(os.path.join(a.patches, own)):
+                rows.append((key, e, v, None, {'route': f'{own} exists but is not checked'}, '')); failed += 1
+                continue
+            skipped += 1
             rows.append((key, e, v, None, {}, 'skipped by the builder')); continue
         pf = os.path.abspath(os.path.join(a.patches, patch))
         if not os.path.exists(pf):
@@ -315,7 +324,7 @@ def main():
     if summary:
         with open(summary, 'a') as f:
             f.write(f"### ADIOS on the OnePlus trees: {len(rows) - failed}/{len(rows)} clean\n\n" + '\n'.join(lines) + '\n')
-    print(f"\n{len(rows) - failed}/{len(rows)} trees clean")
+    print(f"\n{len(rows) - failed - skipped}/{len(rows)} trees clean, {skipped} skipped, {failed} failed")
     sys.exit(1 if failed else 0)
 
 

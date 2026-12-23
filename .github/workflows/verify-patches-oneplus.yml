@@ -93,7 +93,7 @@ jobs:
           set -uo pipefail
           KP="$PWD/common"
           OV="$PWD/oneplus/module_overlay"
-          fails=0; checked=0; skipped=0
+          fails=0; checked=0; skipped=0; neterr=0
           # Mirrors the builder's own selection (build-kernel/action.yml):
           #   audit_user always; selinuxfs_6_12/attr_6_12 on 6.12 else the base;
           #   quiet_audit on 6.6/6.12 else quiet_audit_legacy.
@@ -114,10 +114,19 @@ jobs:
           # they are checked against it rather than skipped. The rest are OnePlusOSS.
           tget() {  # $1 = path in the tree, $2 = output file; uses $name/$rev
             mkdir -p "$(dirname "$2")"
+            local url code
             case "$name" in
-              kernel/common) curl -sfL --retry 3 "https://android.googlesource.com/kernel/common/+/$rev/$1?format=TEXT" | base64 -d > "$2" 2>/dev/null ;;
-              *) curl -sfL "https://raw.githubusercontent.com/OnePlusOSS/$name/$rev/$1" -o "$2" ;;
-            esac || rm -f "$2"
+              kernel/common) url="https://android.googlesource.com/kernel/common/+/$rev/$1?format=TEXT" ;;
+              *) url="https://raw.githubusercontent.com/OnePlusOSS/$name/$rev/$1" ;;
+            esac
+            code=$(curl -sL --retry 3 -w '%{http_code}' -o "$2.dl" "$url") || code=000
+            case "$code" in
+              200)
+                if [ "$name" = kernel/common ]; then base64 -d < "$2.dl" > "$2"; else cp "$2.dl" "$2"; fi ;;
+              404) rm -f "$2" ;;
+              *) rm -f "$2"; neterr=$((neterr+1)); echo "::error::HTTP $code for $1 in $name@${rev:0:8}" ;;
+            esac
+            rm -f "$2.dl"
           }
           gfetch() {  # $1 = patch basename under common/_ghost; uses $d/$name/$rev
             local f
@@ -283,7 +292,9 @@ jobs:
             fi
           done < .verify/pairs.txt
           echo
-          echo "trees checked: $checked   failed: $fails   skipped: $skipped"
+          echo "trees checked: $checked   failed: $fails   skipped: $skipped   download errors: $neterr"
+          [ "$checked" -gt 0 ] && [ "$skipped" -eq 0 ] && [ "$neterr" -eq 0 ] \
+            || { echo "::error::not every tree was checked"; exit 1; }
           [ "$fails" -eq 0 ] || { echo "::error::$fails tree(s) reject at least one patch - the builders will fail on these"; exit 1; }
           echo "every _hook/_pathhide patch applies on every tree the fleet builds,"
           echo "and every _ghost family resolves to exactly one variant - the one its kernel version claims,"
