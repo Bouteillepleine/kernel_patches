@@ -39,7 +39,7 @@ index 0c5e545..c124afb 100644
 +{
 +	memcpy(&ghost_task, &init_task, sizeof(struct task_struct));
 +	
-+	strncpy(ghost_task.comm, "ghost-task-sentinel", TASK_COMM_LEN);
++	strscpy(ghost_task.comm, "ghost-task-sentinel", TASK_COMM_LEN);
 +	ghost_task.pid = -1;
 +	ghost_task.tgid = -1;
 +
