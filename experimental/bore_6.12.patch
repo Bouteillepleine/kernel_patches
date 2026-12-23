@@ -281,7 +281,7 @@ new file mode 100644
 index 0000000..86c35aa
 --- /dev/null
 +++ b/kernel/sched/bore.c
-@@ -0,0 +1,587 @@
+@@ -0,0 +1,589 @@
 +/*
 + *  Burst-Oriented Response Enhancer (BORE) CPU Scheduler
 + *  Copyright (C) 2021-2025 Masahito Suzuki <firelzrd@gmail.com>
@@ -624,6 +624,8 @@ index 0000000..86c35aa
 +	struct bore_ctx *ctx = p_bore(p);
 +
 +	if (unlikely(!ctx)) {
++		/* the score restarts at 0, so drop the weight copied from the parent */
++		set_load_weight(p, false);
 +		ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 +		if (unlikely(!ctx)) return;
 +		p_bore(p) = ctx;
@@ -1321,18 +1323,18 @@ index b5d5cc9..26007e7 100644
  	if (dequeue_entities(rq, &p->se, flags) < 0)
  		return false;
  
-@@ -9042,6 +9152,11 @@ static void check_preempt_wakeup_fair(struct rq *rq, struct task_struct *p, int
- 	cse_is_idle = se_is_idle(se);
- 	pse_is_idle = se_is_idle(pse);
- 
+@@ -9068,6 +9178,11 @@ static void check_preempt_wakeup_fair(struct rq *rq, struct task_struct *p, int
+ 		goto preempt;
+ 	if (ignore)
+ 		return;
 +#ifdef CONFIG_SCHED_BORE
 +	if (do_preempt_weight(cfs_rq, pse, se))
 +		cancel_protect_slice(se);
 +#endif
 +
  	/*
- 	 * Preempt an idle entity in favor of a non-idle entity (and don't preempt
- 	 * in the inverse case).
+ 	 * If @p has a shorter slice than current and @p is eligible, override
+ 	 * current's slice protection in order to allow preemption.
 @@ -9263,16 +9378,25 @@ static void yield_task_fair(struct rq *rq)
  	/*
  	 * Are we the only task in the tree?

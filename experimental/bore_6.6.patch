@@ -221,7 +221,7 @@ new file mode 100644
 index 0000000..f24f1ec
 --- /dev/null
 +++ b/kernel/sched/bore.c
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,495 @@
 +/*
 + *  Burst-Oriented Response Enhancer (BORE) CPU Scheduler
 + *  Copyright (C) 2021-2024 Masahito Suzuki <firelzrd@gmail.com>
@@ -551,6 +551,14 @@ index 0000000..f24f1ec
 +	struct sched_entity *se = &p->se;
 +	struct sched_burst *b;
 +	u8 penalty;
++
++	/* the score restarts at 0, so drop the weight copied from the parent */
++	if (!task_has_idle_policy(p)) {
++		int prio = p->static_prio - MAX_RT_PRIO;
++
++		se->load.weight = scale_load(sched_prio_to_weight[prio]);
++		se->load.inv_weight = sched_prio_to_wmult[prio];
++	}
 +
 +	b = kzalloc(sizeof(struct sched_burst), GFP_KERNEL);
 +	se->bore = b;

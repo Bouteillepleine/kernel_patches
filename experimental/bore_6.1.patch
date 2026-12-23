@@ -100,7 +100,7 @@ diff --git a/kernel/sched/core.c b/kernel/sched/core.c
 index 31fabf8..073e3b4 100644
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
-@@ -4535,6 +4535,148 @@ int wake_up_state(struct task_struct *p, unsigned int state)
+@@ -4535,6 +4535,150 @@ int wake_up_state(struct task_struct *p, unsigned int state)
  }
  EXPORT_SYMBOL(wake_up_state);
  
@@ -123,6 +123,8 @@ index 31fabf8..073e3b4 100644
 +	/* per-task BORE state is allocated in sched_post_fork_bore() (sleepable);
 +	 * __sched_fork() also runs from init_idle() under rq-lock where a
 +	 * GFP_KERNEL alloc would sleep-in-atomic. bore stays NULL until then. */
++	/* the score restarts at 0, so drop the weight copied from the parent */
++	set_load_weight(p, false);
 +}
 +
 +static u32 count_child_tasks(struct task_struct *p) {
@@ -249,7 +251,7 @@ index 31fabf8..073e3b4 100644
  /*
   * Perform scheduler related setup for a newly forked process p.
   * p is forked by current.
-@@ -4551,6 +4693,9 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
+@@ -4551,6 +4695,9 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
  	p->se.prev_sum_exec_runtime	= 0;
  	p->se.nr_migrations		= 0;
  	p->se.vruntime			= 0;
@@ -259,7 +261,7 @@ index 31fabf8..073e3b4 100644
  	INIT_LIST_HEAD(&p->se.group_node);
  
  #ifdef CONFIG_FAIR_GROUP_SCHED
-@@ -4862,6 +5007,9 @@ void sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
+@@ -4862,6 +5009,9 @@ void sched_cgroup_fork(struct task_struct *p, struct kernel_clone_args *kargs)
  
  void sched_post_fork(struct task_struct *p)
  {
@@ -269,7 +271,7 @@ index 31fabf8..073e3b4 100644
  	uclamp_post_fork(p);
  }
  
-@@ -9958,6 +10106,11 @@ void __init sched_init(void)
+@@ -9958,6 +10108,11 @@ void __init sched_init(void)
  	BUG_ON(&dl_sched_class != &stop_sched_class + 1);
  #endif
  
