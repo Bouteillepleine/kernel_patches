@@ -360,7 +360,7 @@ index 3259767..538b564 100644
 +	se->bore->burst_score = se->bore->burst_penalty >> 2;
 +
 +	new_prio = min(39, prio + se->bore->burst_score);
-+	if (new_prio != prev_prio)
++	if (new_prio != prev_prio && !task_has_idle_policy(p))
 +		reweight_task(p, new_prio);
 +}
 +

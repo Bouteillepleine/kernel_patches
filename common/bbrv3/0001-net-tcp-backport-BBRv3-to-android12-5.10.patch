@@ -3070,7 +3070,7 @@ diff --git a/net/ipv4/tcp_input.c b/net/ipv4/tcp_input.c
 index 0d55f05..4952221 100644
 --- a/net/ipv4/tcp_input.c
 +++ b/net/ipv4/tcp_input.c
-@@ -361,7 +361,7 @@ static void __tcp_ecn_check_ce(struct sock *sk, const struct sk_buff *skb)
+@@ -361,7 +361,7 @@ static void __tcp_ecn_check_ce(struct so
  			tcp_enter_quickack_mode(sk, 2);
  		break;
  	case INET_ECN_CE:
@@ -3079,7 +3079,7 @@ index 0d55f05..4952221 100644
  			tcp_ca_event(sk, CA_EVENT_ECN_IS_CE);
  
  		if (!(tp->ecn_flags & TCP_ECN_DEMAND_CWR)) {
-@@ -372,7 +372,7 @@ static void __tcp_ecn_check_ce(struct sock *sk, const struct sk_buff *skb)
+@@ -372,7 +372,7 @@ static void __tcp_ecn_check_ce(struct so
  		tp->ecn_flags |= TCP_ECN_SEEN;
  		break;
  	default:
@@ -3088,7 +3088,7 @@ index 0d55f05..4952221 100644
  			tcp_ca_event(sk, CA_EVENT_ECN_NO_CE);
  		tp->ecn_flags |= TCP_ECN_SEEN;
  		break;
-@@ -1083,7 +1083,20 @@ static void tcp_verify_retransmit_hint(struct tcp_sock *tp, struct sk_buff *skb)
+@@ -1083,7 +1083,20 @@ static void tcp_verify_retransmit_hint(s
   */
  static void tcp_notify_skb_loss_event(struct tcp_sock *tp, const struct sk_buff *skb)
  {
@@ -3109,7 +3109,7 @@ index 0d55f05..4952221 100644
  }
  
  void tcp_mark_skb_lost(struct sock *sk, struct sk_buff *skb)
-@@ -1455,6 +1468,19 @@ static bool tcp_shifted_skb(struct sock *sk, struct sk_buff *prev,
+@@ -1455,6 +1468,19 @@ static bool tcp_shifted_skb(struct sock
  	WARN_ON_ONCE(tcp_skb_pcount(skb) < pcount);
  	tcp_skb_pcount_add(skb, -pcount);
  
@@ -3129,7 +3129,47 @@ index 0d55f05..4952221 100644
  	/* When we're adding to gso_segs == 1, gso_size will be zero,
  	 * in theory this shouldn't be necessary but as long as DSACK
  	 * code can come after this skb later on it's better to keep
-@@ -3718,7 +3742,8 @@ static void tcp_replace_ts_recent(struct tcp_sock *tp, u32 seq)
+@@ -3281,7 +3307,6 @@ static int tcp_clean_rtx_queue(struct so
+ 	long seq_rtt_us = -1L;
+ 	long ca_rtt_us = -1L;
+ 	u32 pkts_acked = 0;
+-	u32 last_in_flight = 0;
+ 	bool rtt_update;
+ 	int flag = 0;
+ 
+@@ -3317,7 +3342,6 @@ static int tcp_clean_rtx_queue(struct so
+ 			if (!first_ackt)
+ 				first_ackt = last_ackt;
+ 
+-			last_in_flight = TCP_SKB_CB(skb)->tx.in_flight;
+ 			if (before(start_seq, reord))
+ 				reord = start_seq;
+ 			if (!after(scb->end_seq, tp->high_seq))
+@@ -3383,8 +3407,8 @@ static int tcp_clean_rtx_queue(struct so
+ 		seq_rtt_us = tcp_stamp_us_delta(tp->tcp_mstamp, first_ackt);
+ 		ca_rtt_us = tcp_stamp_us_delta(tp->tcp_mstamp, last_ackt);
+ 
+-		if (pkts_acked == 1 && last_in_flight < tp->mss_cache &&
+-		    last_in_flight && !prior_sacked && fully_acked &&
++		if (pkts_acked == 1 && fully_acked && !prior_sacked &&
++		    (tp->snd_una - prior_snd_una) < tp->mss_cache &&
+ 		    sack->rate->prior_delivered + 1 == tp->delivered &&
+ 		    !(flag & (FLAG_CA_ALERT | FLAG_SYN_ACKED))) {
+ 			/* Conservatively mark a delayed ACK. It's typically
+@@ -3441,9 +3465,10 @@ static int tcp_clean_rtx_queue(struct so
+ 
+ 	if (icsk->icsk_ca_ops->pkts_acked) {
+ 		struct ack_sample sample = { .pkts_acked = pkts_acked,
+-					     .rtt_us = sack->rate->rtt_us,
+-					     .in_flight = last_in_flight };
++					     .rtt_us = sack->rate->rtt_us };
+ 
++		sample.in_flight = tp->mss_cache *
++			(tp->delivered - sack->rate->prior_delivered);
+ 		icsk->icsk_ca_ops->pkts_acked(sk, &sample);
+ 	}
+ 
+@@ -3718,7 +3743,8 @@ static void tcp_replace_ts_recent(struct
  /* This routine deals with acks during a TLP episode and ends an episode by
   * resetting tlp_high_seq. Ref: TLP algorithm in draft-ietf-tcpm-rack
   */
@@ -3139,7 +3179,7 @@ index 0d55f05..4952221 100644
  {
  	struct tcp_sock *tp = tcp_sk(sk);
  
-@@ -3735,6 +3760,11 @@ static void tcp_process_tlp_ack(struct sock *sk, u32 ack, int flag)
+@@ -3735,6 +3761,11 @@ static void tcp_process_tlp_ack(struct s
  		/* ACK advances: there was a loss, so reduce cwnd. Reset
  		 * tlp_high_seq in tcp_init_cwnd_reduction()
  		 */
@@ -3151,7 +3191,7 @@ index 0d55f05..4952221 100644
  		tcp_init_cwnd_reduction(sk);
  		tcp_set_ca_state(sk, TCP_CA_CWR);
  		tcp_end_cwnd_reduction(sk);
-@@ -3745,6 +3771,11 @@ static void tcp_process_tlp_ack(struct sock *sk, u32 ack, int flag)
+@@ -3745,6 +3776,11 @@ static void tcp_process_tlp_ack(struct s
  			     FLAG_NOT_DUP | FLAG_DATA_SACKED))) {
  		/* Pure dupack: original and TLP probe arrived; no loss */
  		tp->tlp_high_seq = 0;
@@ -3163,7 +3203,7 @@ index 0d55f05..4952221 100644
  	}
  }
  
-@@ -3864,6 +3895,7 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
+@@ -3864,6 +3900,7 @@ static int tcp_ack(struct sock *sk, cons
  
  	prior_fack = tcp_is_sack(tp) ? tcp_highest_sack_seq(tp) : tp->snd_una;
  	rs.prior_in_flight = tcp_packets_in_flight(tp);
@@ -3171,7 +3211,7 @@ index 0d55f05..4952221 100644
  
  	/* ts_recent update must be made after we are sure that the packet
  	 * is in window.
-@@ -3929,7 +3961,7 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
+@@ -3929,7 +3966,7 @@ static int tcp_ack(struct sock *sk, cons
  	tcp_in_ack_event(sk, flag);
  
  	if (tp->tlp_high_seq)
@@ -3180,7 +3220,7 @@ index 0d55f05..4952221 100644
  
  	if (tcp_ack_is_dubious(sk, flag)) {
  		if (!(flag & (FLAG_SND_UNA_ADVANCED |
-@@ -3953,6 +3985,7 @@ static int tcp_ack(struct sock *sk, const struct sk_buff *skb, int flag)
+@@ -3953,6 +3990,7 @@ static int tcp_ack(struct sock *sk, cons
  	delivered = tcp_newly_delivered(sk, delivered, flag);
  	lost = tp->lost - lost;			/* freshly marked lost */
  	rs.is_ack_delayed = !!(flag & FLAG_ACK_MAYBE_DELAYED);
@@ -3188,7 +3228,7 @@ index 0d55f05..4952221 100644
  	tcp_rate_gen(sk, delivered, lost, is_sack_reneg, sack_state.rate);
  	tcp_cong_control(sk, ack, delivered, flag, sack_state.rate);
  	tcp_xmit_recovery(sk, rexmit);
-@@ -3973,7 +4006,7 @@ no_queue:
+@@ -3973,7 +4011,7 @@ no_queue:
  	tcp_ack_probe(sk);
  
  	if (tp->tlp_high_seq)
@@ -3197,7 +3237,7 @@ index 0d55f05..4952221 100644
  	return 1;
  
  old_ack:
-@@ -5523,13 +5556,14 @@ static void __tcp_ack_snd_check(struct sock *sk, int ofo_possible)
+@@ -5523,13 +5561,14 @@ static void __tcp_ack_snd_check(struct s
  
  	    /* More than one full frame received... */
  	if (((tp->rcv_nxt - tp->rcv_wup) > inet_csk(sk)->icsk_ack.rcv_mss &&
@@ -3261,7 +3301,7 @@ diff --git a/net/ipv4/tcp_output.c b/net/ipv4/tcp_output.c
 index fde4870..5cdecaa 100644
 --- a/net/ipv4/tcp_output.c
 +++ b/net/ipv4/tcp_output.c
-@@ -322,10 +322,9 @@ static void tcp_ecn_send_syn(struct sock *sk, struct sk_buff *skb)
+@@ -322,10 +322,9 @@ static void tcp_ecn_send_syn(struct sock
  	bool bpf_needs_ecn = tcp_bpf_ca_needs_ecn(sk);
  	bool use_ecn = sock_net(sk)->ipv4.sysctl_tcp_ecn == 1 ||
  		tcp_ca_needs_ecn(sk) || bpf_needs_ecn;
@@ -3273,7 +3313,7 @@ index fde4870..5cdecaa 100644
  		if (dst && dst_feature(dst, RTAX_FEATURE_ECN))
  			use_ecn = true;
  	}
-@@ -337,6 +336,9 @@ static void tcp_ecn_send_syn(struct sock *sk, struct sk_buff *skb)
+@@ -337,6 +336,9 @@ static void tcp_ecn_send_syn(struct sock
  		tp->ecn_flags = TCP_ECN_OK;
  		if (tcp_ca_needs_ecn(sk) || bpf_needs_ecn)
  			INET_ECN_xmit(sk);
@@ -3283,7 +3323,7 @@ index fde4870..5cdecaa 100644
  	}
  }
  
-@@ -374,7 +376,8 @@ static void tcp_ecn_send(struct sock *sk, struct sk_buff *skb,
+@@ -374,7 +376,8 @@ static void tcp_ecn_send(struct sock *sk
  				th->cwr = 1;
  				skb_shinfo(skb)->gso_type |= SKB_GSO_TCP_ECN;
  			}
@@ -3293,7 +3333,16 @@ index fde4870..5cdecaa 100644
  			/* ACK or retransmitted segment: clear ECT|CE */
  			INET_ECN_dontxmit(sk);
  		}
-@@ -1534,7 +1537,7 @@ int tcp_fragment(struct sock *sk, enum tcp_queue tcp_queue,
+@@ -1256,8 +1259,6 @@ static int __tcp_transmit_skb(struct soc
+ 	tp->tcp_wstamp_ns = max(tp->tcp_wstamp_ns, tp->tcp_clock_cache);
+ 	skb->skb_mstamp_ns = tp->tcp_wstamp_ns;
+ 	if (clone_it) {
+-		TCP_SKB_CB(skb)->tx.in_flight = TCP_SKB_CB(skb)->end_seq
+-			- tp->snd_una;
+ 		oskb = skb;
+ 
+ 		tcp_skb_tsorted_save(oskb) {
+@@ -1534,7 +1535,7 @@ int tcp_fragment(struct sock *sk, enum t
  {
  	struct tcp_sock *tp = tcp_sk(sk);
  	struct sk_buff *buff;
@@ -3302,7 +3351,7 @@ index fde4870..5cdecaa 100644
  	long limit;
  	int nlen;
  	u8 flags;
-@@ -1612,6 +1615,31 @@ int tcp_fragment(struct sock *sk, enum tcp_queue tcp_queue,
+@@ -1612,6 +1613,31 @@ int tcp_fragment(struct sock *sk, enum t
  
  		if (diff)
  			tcp_adjust_pcount(sk, skb, diff);
@@ -3334,7 +3383,7 @@ index fde4870..5cdecaa 100644
  	}
  
  	/* Link BUFF into the send queue. */
-@@ -2862,6 +2889,7 @@ void tcp_send_loss_probe(struct sock *sk)
+@@ -2862,6 +2888,7 @@ void tcp_send_loss_probe(struct sock *sk
  	if (WARN_ON(!skb || !tcp_skb_pcount(skb)))
  		goto rearm_timer;
  

@@ -372,7 +372,7 @@ index d559f63..52bf7f2 100644
 +	se->bore->burst_score = se->bore->burst_penalty >> 2;
 +
 +	new_prio = min(39, prio + se->bore->burst_score);
-+	if (new_prio != prev_prio) {
++	if (new_prio != prev_prio && !task_has_idle_policy(p)) {
 +		struct load_weight lw = {
 +			.weight = scale_load(sched_prio_to_weight[new_prio]),
 +			.inv_weight = sched_prio_to_wmult[new_prio],
