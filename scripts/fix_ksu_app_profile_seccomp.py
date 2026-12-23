@@ -3,9 +3,8 @@
 
 usage: fix_ksu_app_profile_seccomp.py <ksu-dir>
 
-MUST RUN AFTER the SUSFS enable patch and its fix set. SUSFS rewrites both files
-this touches, so running before it makes app_profile.c reject against
-10_enable_susfs_for_ksu.patch and its fix_app_profile.c.patch.
+MUST RUN AFTER the SUSFS enable patch and its fix set, which rewrite the file
+this touches.
 
 WHY THIS EXISTS. An app granted root ends up with
 
@@ -30,8 +29,8 @@ which is no protection at all: TIF_SECCOMP is set precisely *because* a filter
 exists, so the guard passes and the teardown proceeds. It merely skips a pointless
 call on unfiltered tasks.
 
-WHAT THIS DOES. Restores KSUN's own approach at all five sites, then removes the
-helper and its extern so nothing can reach it again. The replacement block is
+WHAT THIS DOES. Restores KSUN's own approach in setuid_hook.c and removes the
+extern there. app_profile.c keeps disable_seccomp() for the su escape. The replacement block is
 copied from upstream setuid_hook.c, not invented.
 
 WHAT IT ALLOWS, AND WHY THAT IS NOT A PRIVILEGE GRANT. Upstream whitelists only the
@@ -60,7 +59,9 @@ import os
 import re
 import sys
 
-FILES = ("kernel/hook/setuid_hook.c", "kernel/policy/app_profile.c")
+# app_profile.c is the su escape: upstream drops the filter there, so a root
+# shell can call insmod, swapon or date -s. The app itself keeps its filter.
+FILES = ("kernel/hook/setuid_hook.c",)
 INCLUDE = '#include "infra/seccomp_cache.h"\n'
 
 SYSCALLS = (
