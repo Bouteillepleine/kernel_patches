@@ -10,7 +10,7 @@ kernel is built; it takes a few minutes.
 
 usage: verify_adios_oneplus.py --builder DIR --patches DIR --work DIR
 """
-import argparse, base64, collections, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
+import argparse, base64, collections, hashlib, http.client, json, os, re, shutil, subprocess, sys, tempfile, time
 import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +22,7 @@ FILES = ['Makefile', 'block/Kconfig.iosched', 'block/Makefile', 'block/elevator.
          'include/linux/hrtimer.h', 'block/blk-stat.h', 'include/linux/blk-cgroup.h', 'block/blk-cgroup.h',
          'include/uapi/linux/ioprio.h', 'include/linux/ioprio.h']
 REQUIRED = ['Makefile', 'block/Makefile', 'block/elevator.c', 'block/blk-mq.c']
+RETRY_FOR = 600  # seconds, for all downloads together
 
 
 def fleet_from_builder(builder):
@@ -73,26 +74,51 @@ def tree_id(tree):
     return hashlib.sha1('|'.join(tree).encode()).hexdigest()[:12]
 
 
-def fetch(work, tree, path):
+def fetch(work, tree, path, give_up):
+    """None, or why the file could not be downloaded. A 404 is not an error."""
     dst = os.path.join(work, tree_id(tree), path)
     if os.path.exists(dst) or os.path.exists(dst + '.404'):
-        return
+        return None
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     url, b64 = file_url(tree, path)
     req = urllib.request.Request(url, headers={'User-Agent': 'kernel-patches-ci'})
-    for attempt in range(6):
+    attempt = 0
+    while True:
+        wait = min(2 ** attempt, 60)
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 data = r.read()
-            open(dst, 'wb').write(base64.b64decode(data) if b64 else data)
-            return
+            data = base64.b64decode(data) if b64 else data
+            with open(dst, 'wb') as f:
+                f.write(data)
+            return None
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 open(dst + '.404', 'w').write(url)
-                return
-        except OSError:
-            pass
-        time.sleep(2 ** attempt)
+                return None
+            err = f'HTTP {e.code}'
+            hint = e.headers.get('Retry-After') or ''
+            if hint.isdigit():
+                wait = max(wait, int(hint))
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            err = f'{type(e).__name__}: {e}'
+        attempt += 1
+        if time.monotonic() + wait > give_up:
+            return f'{path}: {err} after {attempt} tries'
+        time.sleep(wait)
+
+
+def fetch_all(work, trees):
+    """{tree: [errors]}. Only two at a time from Google's server, where downloads failed at random."""
+    give_up = time.monotonic() + RETRY_FOR
+    errors = collections.defaultdict(list)
+    with ThreadPoolExecutor(8) as github, ThreadPoolExecutor(2) as other:
+        jobs = [(k, (github if 'github.com' in k[0] else other).submit(fetch, work, k, p, give_up))
+                for k in trees for p in FILES]
+        for k, job in jobs:
+            if job.result():
+                errors[k].append(job.result())
+    return errors
 
 
 class Tree:
@@ -281,13 +307,15 @@ def main():
         e = trees.setdefault(key, {'models': [], 'socs': set(), 'branches': set()})
         e['models'].append(x['model']); e['socs'].add(x['soc']); e['branches'].add(x['branch'])
     print(f"{len(fleet)} configs -> {len(trees)} trees", flush=True)
-    with ThreadPoolExecutor(8) as ex:
-        list(ex.map(lambda j: fetch(a.work, *j), [(k, p) for k in trees for p in FILES]))
+    errors = fetch_all(a.work, trees)
 
     rows, failed = [], 0
     skipped = 0
     for key, e in trees.items():
         t = Tree(a.work, key)
+        if errors.get(key):
+            rows.append((key, e, None, None, {'download failed': '; '.join(errors[key])}, '')); failed += 1
+            continue
         missing = [p for p in REQUIRED if not os.path.exists(os.path.join(t.dir, p))]
         if missing:
             rows.append((key, e, None, None, {'fetch': 'missing ' + ', '.join(missing)}, '')); failed += 1
