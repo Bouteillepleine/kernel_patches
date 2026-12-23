@@ -24,7 +24,7 @@ USAGE
 -----
     check_preimages.py --trees <dir> <patch>...
 
-<dir> holds one subdirectory per kernel version (5.10, 5.15, 6.1, 6.6, 6.12),
+<dir> holds one subdirectory per kernel version (5.10, 5.15, 6.1, 6.6, 6.12, 6.18),
 each laid out like a kernel source root -- at minimum the files the patches name.
 A patch that does not match a tree is NOT an error: that is how per-version
 variants are supposed to behave, and `apply_first_of` is what decides which one
@@ -36,7 +36,7 @@ import argparse
 import os
 import sys
 
-VERSIONS = ["5.10", "5.15", "6.1", "6.6", "6.12"]
+VERSIONS = ["5.10", "5.15", "6.1", "6.6", "6.12", "6.18"]
 
 
 def hunks(path, want_added=False):

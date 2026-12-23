@@ -53,7 +53,7 @@ USAGE
     check_susfs_collisions.py --trees <dir> --susfs <dir> [--stack <script>] <patch>...
     check_susfs_collisions.py --fetch-susfs <dir>     # the five gki patches
 
-<trees> holds one subdirectory per kernel version (5.10, 5.15, 6.1, 6.6, 6.12),
+<trees> holds one subdirectory per kernel version (5.10, 5.15, 6.1, 6.6, 6.12, 6.18),
 each laid out like a kernel source root -- the same layout check_preimages.py
 takes, so a CI job that builds one can hand it to both.
 
@@ -68,14 +68,17 @@ import sys
 import tempfile
 import urllib.request
 
-VERSIONS = ["5.10", "5.15", "6.1", "6.6", "6.12"]
+VERSIONS = ["5.10", "5.15", "6.1", "6.6", "6.12", "6.18"]
 BRANCH = {
     "5.10": "android12-5.10",
     "5.15": "android13-5.15",
     "6.1": "android14-6.1",
     "6.6": "android15-6.6",
     "6.12": "android16-6.12",
+    "6.18": "android17-6.18",
 }
+# susfs4ksu has no 6.18 branch, the builders apply the 6.12 patch there
+SUSFS_BRANCH = dict(BRANCH, **{"6.18": BRANCH["6.12"]})
 RAW = ("https://gitlab.com/simonpunk/susfs4ksu/-/raw/gki-{b}"
        "/kernel_patches/50_add_susfs_in_gki-{b}.patch")
 
@@ -159,7 +162,7 @@ def deferred_patches(stack_path):
 
 def fetch(dest):
     os.makedirs(dest, exist_ok=True)
-    for b in BRANCH.values():
+    for b in sorted(set(SUSFS_BRANCH.values())):
         out = os.path.join(dest, "50_add_susfs_in_gki-%s.patch" % b)
         with urllib.request.urlopen(RAW.format(b=b), timeout=90) as r:
             data = r.read()
@@ -191,7 +194,7 @@ def main():
 
     susfs_by_ver = {}
     for v in VERSIONS:
-        p = os.path.join(args.susfs, "50_add_susfs_in_gki-%s.patch" % BRANCH[v])
+        p = os.path.join(args.susfs, "50_add_susfs_in_gki-%s.patch" % SUSFS_BRANCH[v])
         if os.path.exists(p):
             susfs_by_ver[v] = split_by_file(p)
 

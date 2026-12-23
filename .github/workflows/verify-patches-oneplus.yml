@@ -214,7 +214,7 @@ jobs:
                 [ -s "$d/$f" ] || missing=1
               done
               if [ "$missing" = 1 ]; then row="$row n/a:$(basename "$p")"; continue; fi
-              if (cd "$d" && patch -p1 --forward --dry-run < "$KP/$p" >/dev/null 2>&1); then
+              if (cd "$d" && patch -p1 -F0 --forward --dry-run < "$KP/$p" >/dev/null 2>&1); then
                 row="$row ok"
               else
                 row="$row ***$(basename "$p")***"; bad=1
@@ -252,6 +252,8 @@ jobs:
               gfam ghost_open.patch ghost_open.patch
               gfam ghost_build_integration.patch ghost_build_integration.patch
             else
+              # still fetch their files, the 6.18 step below reads them
+              if [ "$kv" = 6.18 ]; then for g in "$KP"/_ghost/*.patch; do gfetch "$(basename "$g")"; done; fi
               echo "::warning::$name @ ${rev:0:8}: no _ghost variant map for k=$kv - _ghost not checked on this tree"
               row="$row skip:ghost"
             fi
@@ -303,3 +305,24 @@ jobs:
           echo "every _hook/_pathhide patch applies on every tree the fleet builds,"
           echo "and every _ghost family resolves to exactly one variant - the one its kernel version claims,"
           echo "and the module_overlay patch applies on every tree a builder embeds a payload into"
+
+      - name: 6.18 pre-images and SUSFS collisions
+        run: |
+          # verify-hook-pathhide.yml covers 5.10 to 6.12, no job there builds 6.18
+          mkdir -p .verify/pit
+          for m in $(find .verify/t -maxdepth 3 -name Makefile); do
+            if [ "$(awk '/^VERSION/{v=$3}/^PATCHLEVEL/{p=$3}END{print v"."p}' "$m")" = 6.18 ]; then
+              ln -sfn "$PWD/$(dirname "$m")" .verify/pit/6.18
+            fi
+          done
+          [ -d .verify/pit/6.18/fs ] || { echo "::error::no 6.18 tree was fetched"; exit 1; }
+          python3 scripts/check_preimages.py --quiet --trees .verify/pit \
+            common/_ghost/*.patch common/_hook/hide_selinux_attr*.patch \
+            common/_hook/hide_selinux_selinuxfs*.patch common/_hook/quiet*.patch \
+            common/_pathhide/*.patch
+          if python3 scripts/check_susfs_collisions.py --fetch-susfs .verify/susfs; then
+            python3 scripts/check_susfs_collisions.py --trees .verify/pit --susfs .verify/susfs \
+              common/_ghost/*.patch common/_hook/*.patch common/_pathhide/*.patch
+          else
+            echo "::warning::could not fetch the SUSFS patches, 6.18 collisions not checked"
+          fi
