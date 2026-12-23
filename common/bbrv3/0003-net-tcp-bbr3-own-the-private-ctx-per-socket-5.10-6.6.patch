@@ -113,3 +113,25 @@ each of the four.
  		hook = bbr3 ? READ_ONCE(bbr3->skb_marked_lost) : NULL;
  		if (hook)
  			hook(sk, skb);
+--- a/net/ipv4/tcp_bbr3.c
++++ b/net/ipv4/tcp_bbr3.c
+@@ -2264,7 +2264,10 @@
+ 	}
+ }
+ 
+-static size_t bbr3_get_info(struct sock *sk, u32 ext, int *attr,
++/* Not hooked up as .get_info: TCP_CC_INFO calls it without the socket lock,
++ * while setsockopt(TCP_CONGESTION) frees the ctx and reuses its slot.
++ */
++static size_t __maybe_unused bbr3_get_info(struct sock *sk, u32 ext, int *attr,
+ 			    union tcp_cc_info *info)
+ {
+ 	if (ext & (1 << (INET_DIAG_BBRINFO - 1)) ||
+@@ -2348,7 +2351,6 @@
+ 	.cwnd_event	= bbr3_cwnd_event,
+ 	.ssthresh	= bbr3_ssthresh,
+ 	.min_tso_segs = bbr3_tso_segs,
+-	.get_info	= bbr3_get_info,
+ 	.set_state	= bbr3_set_state,
+ };
+ 
