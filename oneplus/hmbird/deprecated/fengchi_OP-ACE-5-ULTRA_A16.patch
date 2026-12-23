@@ -3428,7 +3428,7 @@ index d486b2dd8240..692c9aa0ffa6 100644
  	if (parent)
  		sched_online_group(tg, parent);
  
-@@ -10894,13 +11060,79 @@ static int cpu_cgroup_can_attach(struct cgroup_taskset *tset)
+@@ -10894,13 +11060,81 @@ static int cpu_cgroup_can_attach(struct cgroup_taskset *tset)
  }
  #endif
  
@@ -3466,6 +3466,8 @@ index d486b2dd8240..692c9aa0ffa6 100644
 +	u8 i;
 +
 +	if (!css || !css->cgroup || !css->cgroup->kn)
++		return (u64) HMBIRD_BPF_DSQS_DEADLINE[DEFAULT_CGROUP_DL_IDX];
++	if (css->cgroup->kn->id >= NUMS_CGROUP_KINDS)
 +		return (u64) HMBIRD_BPF_DSQS_DEADLINE[DEFAULT_CGROUP_DL_IDX];
 +	i = min_t(u8, cgroup_ids_table[css->cgroup->kn->id], MAX_GLOBAL_DSQS-1);
 +	if (i < 0) {
