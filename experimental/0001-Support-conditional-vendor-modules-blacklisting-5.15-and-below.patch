@@ -30,7 +30,7 @@ diff --git a/kernel/module.c b/kernel/module.c
 index bcadcef..e9a21eb 100644
 --- a/kernel/module.c
 +++ b/kernel/module.c
-@@ -71,6 +71,34 @@
+@@ -71,6 +71,36 @@
  #define ARCH_SHF_SMALL 0
  #endif
  
@@ -51,7 +51,9 @@ index bcadcef..e9a21eb 100644
 +	if (!mode)
 +		return 0;
 +
-+	if (strcmp(mode, "normal") == 0 || strcmp(mode, "reboot") == 0) {
++	if (!strcmp(mode, "normal") || !strcmp(mode, "reboot") ||
++	    !strcmp(mode, "rtc") || !strcmp(mode, "alarm") || !strcmp(mode, "smpl") ||
++	    !strcmp(mode, "kernel") || !strcmp(mode, "modem") || !strcmp(mode, "android")) {
 +		pr_info("Oplus Boot Mode: Standard state (%s). Debloater remains ACTIVE.\n", mode);
 +	} else {
 +		pr_info("Oplus Boot Mode: Non Standard detected (%s). Disabling module debloater.\n", mode);
