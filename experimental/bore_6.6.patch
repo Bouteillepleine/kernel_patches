@@ -587,8 +587,8 @@ index 0000000..f24f1ec
 +	b->curr_burst_penalty = 0;
 +	b->burst_penalty = 0;
 +	b->burst_score = 0;
-+	memset(&b->child_burst, 0, sizeof(struct sched_burst_cache));
-+	memset(&b->group_burst, 0, sizeof(struct sched_burst_cache));
++	memset(&b->child_burst, 0, offsetof(struct sched_burst_cache, lock));
++	memset(&b->group_burst, 0, offsetof(struct sched_burst_cache, lock));
 +}
 +
 +void sched_bore_free(struct task_struct *p) {
