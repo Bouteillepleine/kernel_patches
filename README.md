@@ -12,7 +12,7 @@ Patches and helper scripts for the NoMount OnePlus kernel builders. The builders
 | `common/bbrv3` | BBRv3 |
 | `common/droidspaces`, `common/ntsync` | Droidspaces and NTSync support |
 | `common/*.patch` | Kernel tweaks (`opt` config flag), unicode and misc fixes |
-| `common/vendor_modules`, `oneplus/module_overlay` | Vendor module handling |
+| `oneplus/module_overlay` | Vendor module handling |
 | `experimental` | BORE, ADIOS, vendor module blacklisting |
 | `next/susfs_fix_patches/<set>` | KernelSU-Next fix sets, picked by `enable_patch.sha256`, then by SUSFS version |
 | `oneplus/hmbird` | HMBIRD / fengchi patches (A16) |
