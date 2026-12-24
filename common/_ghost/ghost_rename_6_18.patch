@@ -1,6 +1,6 @@
 --- a/fs/namei.c
 +++ b/fs/namei.c
-@@ -5392,6 +5392,16 @@ int do_renameat2(int olddfd, struct filename *from, int newdfd,
+@@ -5319,12 +5319,44 @@
  	error = PTR_ERR(old_dentry);
  	if (IS_ERR(old_dentry))
  		goto exit3;
@@ -17,3 +17,31 @@
  	new_dentry = lookup_one_qstr_excl(&new_last, new_path.dentry,
  					  lookup_flags | target_flags);
  	error = PTR_ERR(new_dentry);
++	/* NOREPLACE: the lookup has already dropped the dentry it found */
++	if (new_dentry == ERR_PTR(-EEXIST)) {
++		extern bool ghost_hidden_path(const struct path *gp);
++		struct path gnew = { .mnt = new_path.mnt,
++				     .dentry = d_lookup(new_path.dentry, &new_last) };
++
++		if (gnew.dentry && d_is_positive(gnew.dentry) && ghost_hidden_path(&gnew)) {
++			if (!d_is_dir(old_dentry) &&
++			    (old_last.name[old_last.len] || new_last.name[new_last.len]))
++				error = -ENOTDIR;
++			else
++				error = old_dentry == trap ? -EINVAL : -EACCES;
++		}
++		dput(gnew.dentry);
++	}
+ 	if (IS_ERR(new_dentry))
+ 		goto exit4;
+ 	if (flags & RENAME_EXCHANGE) {
++		extern bool ghost_hidden_path(const struct path *gp);
++		struct path gnew = { .mnt = new_path.mnt, .dentry = new_dentry };
++
++		if (ghost_hidden_path(&gnew)) {
++			error = -ENOENT;
++			goto exit5;
++		}
+ 		if (!d_is_dir(new_dentry)) {
+ 			error = -ENOTDIR;
+ 			if (new_last.name[new_last.len])

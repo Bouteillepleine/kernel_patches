@@ -1030,9 +1030,13 @@ verify_ghost() {
     [ -f "$d/fs/proc/ghost.c" ] || die "_ghost: fs/proc/ghost.c missing"
     [ -f "$d/fs/proc/ghost.h" ] || die "_ghost: fs/proc/ghost.h missing"
     objy "$d/fs/proc/Makefile" 'ghost.o' "_ghost"
-    for f in path_lookupat path_parentat filename_create do_renameat2; do
+    for f in path_lookupat path_parentat filename_create; do
         calls "$d/fs/namei.c" "$f" ghost_hidden_path 1
     done
+    # The old name, then the new one; 6.18 checks the new name per flag.
+    n=2
+    if [ "$KERNEL_VER" = 6.18 ]; then n=3; fi
+    calls "$d/fs/namei.c" do_renameat2 ghost_hidden_path "$n"
     calls "$d/fs/namei.c" do_open ghost_hidden_path 2
     calls "$d/block/ioprio.c" ioprio_set ghost_uid_lookup_as 1
     calls "$d/block/ioprio.c" ioprio_get ghost_uid_lookup_as 1
@@ -1087,6 +1091,8 @@ verify_ghost() {
     infn "$d/fs/namei.c" '^static int do_open' 'return -EACCES;' \
         "_ghost: the open(2) guard answers O_CREAT on a hidden path with ENOENT again. An absent name under O_CREAT gets EROFS or EACCES from the create checks; ENOENT is impossible in a directory that exists."
     infn "$d/fs/namei.c" '^int do_renameat2' 'struct path gpath = { .mnt = old_path.mnt, .dentry = old_dentry }'         "_ghost: the rename(2) source guard is not inside do_renameat2() -- a hidden source renames like any other file, which both answers where an absent one says ENOENT and moves the object out of the path that hides it"
+    infn "$d/fs/namei.c" '^int do_renameat2' 'struct path gnew = { .mnt = new_path.mnt' \
+        "_ghost: the rename(2) target guard is not inside do_renameat2() -- RENAME_NOREPLACE and RENAME_EXCHANGE onto a hidden name answer EEXIST and EACCES where an absent one answers EACCES and ENOENT"
     if awk '/^int do_renameat2/,/^}/' "$d/fs/namei.c" | grep -q 'err2'; then
         die "_ghost: the create guard landed in do_renameat2, not filename_create. The rename guard belongs there; the err2/-EACCES one does not."
     fi
@@ -1880,13 +1886,13 @@ do_ghost() {
     esac
     apply_first_of ghost-readlink "$REQ_READLINK" \
         "$GH/ghost_readlink_6_12.patch" "$GH/ghost_readlink_5_10.patch"
-    # rename(2), SOURCE half only. At that point `error` is already -ENOENT and
-    # exit4 is the unwind a genuinely absent source takes, so a hidden source is
+    # rename(2). At that point `error` is already -ENOENT and exit4 is the
+    # unwind a genuinely absent source takes, so a hidden source is
     # byte-identical to an absent one -- and it also stops a hidden file being
-    # renamed out of the path that hides it. The TARGET half is deliberately not
-    # guarded: rename onto an absent target SUCCEEDS, and no error a guard can
-    # return matches that without performing the rename, so RENAME_NOREPLACE
-    # onto a hidden target still answers -EEXIST. Same trade as filename_create.
+    # renamed out of the path that hides it. A hidden target is guarded for
+    # RENAME_NOREPLACE and RENAME_EXCHANGE, which report whether it exists. In a
+    # folder the caller can write, NOREPLACE answers -EACCES where an absent name
+    # succeeds: same trade as filename_create. A plain rename is left alone.
     local REQ_RENAME
     # 6.18's lookup_one_qstr_excl() answers -ENOENT for an absent source itself,
     # so its guard sets the errno rather than inheriting it.

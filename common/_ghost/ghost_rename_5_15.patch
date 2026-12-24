@@ -1,6 +1,6 @@
 --- a/fs/namei.c
 +++ b/fs/namei.c
-@@ -4940,6 +4940,13 @@
+@@ -5125,11 +5125,34 @@
  	error = -ENOENT;
  	if (d_is_negative(old_dentry))
  		goto exit4;
@@ -14,3 +14,24 @@
  	new_dentry = lookup_one_qstr_excl(&new_last, new_path.dentry,
  					  lookup_flags | target_flags);
  	error = PTR_ERR(new_dentry);
+ 	if (IS_ERR(new_dentry))
+ 		goto exit4;
++	/* an exchange needs the new name to exist, NOREPLACE needs it not to */
++	if ((flags & (RENAME_NOREPLACE | RENAME_EXCHANGE)) && d_is_positive(new_dentry)) {
++		extern bool ghost_hidden_path(const struct path *gp);
++		struct path gnew = { .mnt = new_path.mnt, .dentry = new_dentry };
++
++		if (ghost_hidden_path(&gnew)) {
++			if (flags & RENAME_EXCHANGE)
++				error = -ENOENT;
++			else if (!d_is_dir(old_dentry) &&
++				 (old_last.name[old_last.len] || new_last.name[new_last.len]))
++				error = -ENOTDIR;
++			else
++				error = old_dentry == trap ? -EINVAL : -EACCES;
++			goto exit5;
++		}
++	}
+ 	error = -EEXIST;
+ 	if ((flags & RENAME_NOREPLACE) && d_is_positive(new_dentry))
+ 		goto exit5;
