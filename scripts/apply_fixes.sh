@@ -8,6 +8,8 @@ cd "${COMMON_KERNEL_FOLDER:?}"
 KV=$(awk '/^VERSION *=/{v=$3} /^PATCHLEVEL *=/{print v "." $3; exit}' Makefile)
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/common/fixes/$KV"
 [ -d "$D" ] || { echo "no fixes for $KV"; exit 0; }
+left=$(ls "$D" | grep -vxE '[0-9]{4}-[A-Za-z0-9-]+(\.v[0-9]+)?\.patch|markers' || true)
+[ -z "$left" ] || { echo "::error::not read for $KV:" $left; exit 1; }
 for n in $(ls "$D" | sed -nE 's/^([0-9]{4}-[A-Za-z0-9-]+)(\.v[0-9]+)?\.patch$/\1/p' | sort -u); do
   r=""
   for v in "$D/$n.patch" "$D/$n".v*.patch; do

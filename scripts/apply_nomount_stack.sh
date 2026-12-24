@@ -1014,6 +1014,15 @@ infn() {
     die "$4"
 }
 
+# code_only <file>: the file without comments and without #if 0 blocks.
+code_only() {
+    perl -0pe 's{("(?:\\.|[^"\\\n])*")|/\*.*?\*/|//[^\n]*}{$1 // " "}gse' "$1" | awk '
+        /^[[:space:]]*#[[:space:]]*if/ { d++; if (!off && /if[[:space:]]+0([^0-9A-Za-z]|$)/) { off = d; next } }
+        off == d && /^[[:space:]]*#[[:space:]]*(else|elif)/ { off = 0; next }
+        /^[[:space:]]*#[[:space:]]*endif/ { d--; if (off > d) { off = 0; next } }
+        !off'
+}
+
 # calls <file> <function> <symbol> <n>: that body must call symbol exactly n times.
 # infn cannot tell a call from the extern line above it.
 calls() {
@@ -1022,7 +1031,7 @@ calls() {
         /^[A-Za-z]/ && !/;[[:space:]]*$/ && $0 ~ ("(^|[ *(])" fn "[(,]") { on = 1 }
         /^}/ { on = 0 }
         on && !/extern/ && !/^[[:space:]]*(\/\*|\*|\/\/)/ { n += gsub("(^|[^A-Za-z0-9_])" sym "[(]", "") }
-        END { print n + 0 }' "$1" 2>/dev/null)" || true
+        END { print n + 0 }' <(code_only "$1") 2>/dev/null)" || true
     [ "$got" = "$4" ] || die "$1: $2() calls $3() ${got:-0} times, expected $4"
 }
 
