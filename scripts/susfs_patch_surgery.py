@@ -840,6 +840,52 @@ def split_fake_name_queue(sections, tree):
     return 'fs/namei.c: __lookup_slow() has its own wait queue for the fake name'
 
 
+# The sus_kstat mark sits in *stat while the file system fills it. overlayfs and
+# the NoMount engine fill it from another file and wipe the mark, and with it
+# the spoof. Keep the mark, and the mount id chosen with it, in locals.
+KSTAT_CALL = '\t\tint err = inode->i_op->getattr('
+KSTAT_DONE = '\t\tif (!err) {\n\t\t\tif (stat->result_mask & STATX_SUS_KSTAT) {'
+KSTAT_SAVE = ('\t\tu32 sus = stat->result_mask & (STATX_SUS_KSTAT | STATX_SUS_KSTAT_FUSE);\n'
+              '\t\tu64 sus_mnt_id = stat->mnt_id;\n')
+KSTAT_BACK = ('\t\tif (!err) {\n\t\t\tif (sus) {\n\t\t\t\tstat->result_mask |= sus;\n'
+              '\t\t\t\tstat->mnt_id = sus_mnt_id;\n\t\t\t}\n')
+
+
+def keep_kstat_mark(sections, tree):
+    def fix(text):
+        return (text.replace(KSTAT_CALL, KSTAT_SAVE + KSTAT_CALL)
+                .replace(KSTAT_DONE, KSTAT_BACK + KSTAT_DONE.split('\n', 1)[1]))
+
+    n = 0
+    for sec in sections:
+        if sec[1] != 'fs/stat.c':
+            continue
+        for h in sec[2]:
+            text = '\n'.join(h[1:])
+            call, done = ('+' + x.replace('\n', '\n+') for x in (KSTAT_CALL, KSTAT_DONE))
+            if call not in text:
+                continue
+            if text.count(call) != 1 or text.count(done) != 1:
+                sys.exit('vfs_getattr_nosec() in the susfs patch is not the shape the sus_kstat fix knows')
+            save = '+' + KSTAT_SAVE.rstrip('\n').replace('\n', '\n+') + '\n'
+            back = '+' + KSTAT_BACK.rstrip('\n').replace('\n', '\n+') + '\n'
+            fixed = text.replace(call, save + call).replace(done, back + done.split('\n', 1)[1])
+            m = re.match(r'(@@ -\S+ \+\d+,)(\d+)( @@.*)', h[0], re.S)
+            h[:] = [m[1] + str(int(m[2]) + fixed.count('\n') - text.count('\n')) + m[3]] + fixed.split('\n')
+            n += 1
+    # A reject re-applied by the walk is already in the tree, not the patch.
+    path = tree + '/fs/stat.c'
+    s = read(path)
+    if KSTAT_CALL in s:
+        if s.count(KSTAT_CALL) != 1 or s.count(KSTAT_DONE) != 1:
+            sys.exit('vfs_getattr_nosec() is not the shape the sus_kstat fix knows')
+        write(path, fix(s))
+        n += 1
+    if not n:
+        return None
+    return 'fs/stat.c: the sus_kstat mark is kept while the file system fills the stat'
+
+
 WINDOW = 80
 
 
@@ -1088,7 +1134,8 @@ def main():
         note = fn(tree)
         if note is not None and note != 'already present':
             repaired.append(note)
-    for fn in (declare_kallsyms_p, move_mnt_id_guard, look_up_remote_vma, split_fake_name_queue):
+    for fn in (declare_kallsyms_p, move_mnt_id_guard, look_up_remote_vma, split_fake_name_queue,
+               keep_kstat_mark):
         note = fn(sections, tree)
         if note is not None:
             repaired.append(note)
