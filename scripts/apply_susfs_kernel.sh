@@ -295,7 +295,7 @@ do_apply() { # do_apply <reconciled-patch>
 }
 
 do_verify() {
-    local tm=fs/proc/task_mmu.c before SUSVER SH
+    local tm=fs/proc/task_mmu.c before SUSVER SH SL
 
     # OPEN_REDIRECT calls VMA_PAD_START() and __fold_filemap_fixup_entry(), which
     # only exist on GKI branches carrying Google's page-size-migration work.
@@ -349,6 +349,15 @@ do_verify() {
             die "could not restore __nocfi on my_setprocattr() in $SH"
         note "restored __nocfi on my_setprocattr(); the enable patch had rewritten its signature"
     fi
+
+    # The enable patch reads strncpy()'s return value, a pointer, as a length, so
+    # every file name in the su log came out empty.
+    SL="$KSU_FOLDER/kernel/sulog/event.c"
+    if grep -qs '^    ret = strncpy(dst, filename, dst_len);$' "$SL"; then
+        sed -i 's/^    ret = strncpy(dst, filename, dst_len);$/    strncpy(dst, filename, dst_len);\n    ret = strnlen(filename, dst_len);/' "$SL"
+        note "su log: the file name length comes from strnlen()"
+    fi
+    ! grep -qsE '= *strncpy\(' "$SL" || die "$SL still takes a length from strncpy()"
 
     # ---- assertions ---------------------------------------------------------
     if grep -qE 'ksu_selinux_hide_enabled|fake_status|initialize_fake_status|my_sel_open_handle_status' security/selinux/selinuxfs.c; then

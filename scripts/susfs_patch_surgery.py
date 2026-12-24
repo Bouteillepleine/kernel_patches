@@ -725,6 +725,78 @@ def declare_kallsyms_p(sections, tree):
     return 'scripts/kallsyms.c: is_ignored_symbol() declares no p; the ksu_susfs_prefixes loop now does'
 
 
+# susfs makes mnt_find_id_at() return NULL for a KSU mount. m_start() resumes
+# /proc/<pid>/mountinfo with it, so a read that ends there loses every later
+# mount. The show handlers and do_listmount() skip KSU mounts themselves; only
+# statmount(), through lookup_mnt_in_ns(), needs the check.
+MNT_GUARD = """#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	if (%s->mnt_id >= DEFAULT_KSU_MNT_ID &&
+		susfs_is_current_proc_umounted())
+		return NULL;
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+"""
+MNT_FIND_RUN = MNT_GUARD % 'ret && ret'
+
+
+def move_mnt_id_guard(sections, tree):
+    hit = None
+    for sec in sections:
+        if sec[1] != 'fs/namespace.c':
+            continue
+        for h in sec[2]:
+            if MNT_FIND_RUN in added(h) + '\n' and added(h).count('susfs_is_current_proc_umounted') == 1 \
+                    and len(added_runs(h)) == 1 and not has_deletions(h):
+                hit = (sec, h)
+    path = tree + '/fs/namespace.c'
+    s = read(path)
+    span = function_span(s, 'mnt_find_id_at')
+    # A reject re-applied by the walk is already in the tree, not the patch.
+    placed = span is not None and MNT_FIND_RUN in s[span[0]:span[1]]
+    if hit is None and not placed:
+        return None
+    if placed:
+        s = s[:span[0]] + s[span[0]:span[1]].replace(MNT_FIND_RUN + '\n', '', 1) + s[span[1]:]
+    span = function_span(s, 'lookup_mnt_in_ns')
+    anchor = '\n\treturn &mnt->mnt;\n'
+    if span is None or s[span[0]:span[1]].count(anchor) != 1:
+        sys.exit('lookup_mnt_in_ns() is not where the sus_mount check can move to')
+    s = s[:span[0]] + s[span[0]:span[1]].replace(anchor, '\n' + MNT_GUARD % 'mnt' + anchor) + s[span[1]:]
+    write(path, s)
+    if hit is not None:
+        hit[0][2].remove(hit[1])
+    return 'fs/namespace.c: the KSU mount check moved from mnt_find_id_at() to lookup_mnt_in_ns()'
+
+
+# On 6.6 and newer susfs tests vma before anything has set it.
+MEM_TEST = 'if (vma && vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))'
+MEM_FIXED = MEM_TEST.replace('(vma &&', '((vma = vma_lookup(mm, addr)) &&', 1)
+
+
+def look_up_remote_vma(sections, tree):
+    n = 0
+    for sec in sections:
+        if sec[1] != 'mm/memory.c':
+            continue
+        for h in sec[2]:
+            if 'get_user_page_vma_remote' not in added(h):
+                continue
+            for i, l in enumerate(h):
+                if l.startswith('+') and MEM_TEST in l:
+                    h[i] = l.replace(MEM_TEST, MEM_FIXED)
+                    n += 1
+    path = tree + '/mm/memory.c'
+    s = read(path)
+    span = function_span(s, '__access_remote_vm')
+    if span is not None:
+        body = s[span[0]:span[1]]
+        if MEM_TEST in body and 'get_user_page_vma_remote' in body:
+            write(path, s[:span[0]] + body.replace(MEM_TEST, MEM_FIXED) + s[span[1]:])
+            n += 1
+    if not n:
+        return None
+    return 'mm/memory.c: __access_remote_vm() looks the vma up before the sus_map test'
+
+
 WINDOW = 80
 
 
@@ -973,9 +1045,10 @@ def main():
         note = fn(tree)
         if note is not None and note != 'already present':
             repaired.append(note)
-    note = declare_kallsyms_p(sections, tree)
-    if note is not None:
-        repaired.append(note)
+    for fn in (declare_kallsyms_p, move_mnt_id_guard, look_up_remote_vma):
+        note = fn(sections, tree)
+        if note is not None:
+            repaired.append(note)
 
     for line in done:
         print('   reconciled: ' + line)
