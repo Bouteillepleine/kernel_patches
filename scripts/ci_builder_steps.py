@@ -122,6 +122,8 @@ def run(item):
                 continue
             code = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda x: val.get(x[1], ""), s["run"])
             r = sh(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", code], w, env=env)
+            if n == "Apply CVE backports" and r.returncode == 0:
+                r = sh(["bash", kp + "/scripts/apply_fixes.sh"], w, env=env)
             log.append(f"##### {n} rc={r.returncode}\n{r.stdout}\n{r.stderr}")
             for l in open(w + "/genv"):
                 if "=" in l:
