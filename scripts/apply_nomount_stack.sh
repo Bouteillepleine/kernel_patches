@@ -968,6 +968,7 @@ verify_pathhide() {
     done
     calls "$d/fs/proc/task_mmu.c" task_mem pathhide_hidden_vm_pages 1
     calls "$d/fs/proc/task_mmu.c" task_statm pathhide_hidden_vm_pages 1
+    calls "$d/fs/proc/task_mmu.c" task_vsize pathhide_hidden_vm_pages 1
     for f in map_files_get_link proc_map_files_lookup proc_map_files_readdir; do
         calls "$d/fs/proc/base.c" "$f" pathhide_match_file 1
     done

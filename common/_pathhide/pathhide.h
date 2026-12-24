@@ -10,7 +10,8 @@ struct path;
 
 bool pathhide_match_file(struct file *file);
 bool pathhide_match_path(const struct path *path);
-unsigned long pathhide_hidden_vm_pages(struct mm_struct *mm);
+unsigned long pathhide_hidden_vm_pages(struct mm_struct *mm, unsigned long *exec,
+				       unsigned long *data);
 
 int pathhide_ctl(const char *buf, size_t count);
 int pathhide_get_rule(int idx, char *out, size_t outsz);
