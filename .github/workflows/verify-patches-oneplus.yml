@@ -251,6 +251,7 @@ jobs:
               gfam ghost_chdir.patch ghost_chdir.patch
               gfam ghost_inotify.patch ghost_inotify.patch
               gfam ghost_tmpfile.patch ghost_tmpfile.patch
+              gfam ghost_pidns.patch ghost_pidns.patch
               gfam ghost_access.patch ghost_access.patch
               gfam ghost_open.patch ghost_open.patch
               gfam ghost_build_integration.patch ghost_build_integration.patch

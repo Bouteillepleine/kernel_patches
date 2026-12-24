@@ -1158,6 +1158,8 @@ verify_ghost() {
         "_ghost: the inotify guard is not inside inotify_find_inode()"
     infn "$d/fs/namei.c" '^static int do_tmpfile' 'ghost_hidden_path(&path))' \
         "_ghost: the O_TMPFILE guard is not inside do_tmpfile()"
+    infn "$d/fs/proc/array.c" '^static inline void task_state' 'if (pid->level) {' \
+        "_ghost: the NSpid lines still show outside containers"
     # The mountinfo family had no assertion at all until 2026-11-18, which is
     # exactly how it went unnoticed that the 6.12-only variant fails hunk 2 on
     # every older tree and apply_optional swallowed it. Name all three handlers:
@@ -1774,6 +1776,7 @@ do_ghost() {
     apply_or_die "$GH/ghost_chdir.patch"
     apply_or_die "$GH/ghost_inotify.patch"
     apply_or_die "$GH/ghost_tmpfile.patch"
+    apply_or_die "$GH/ghost_pidns.patch"
     # The task-visibility guard. get/setpriority(PRIO_USER) and ioprio_get/set
     # (IOPRIO_WHO_USER) look a concealed uid up as one no task runs as, so it
     # misses in find_user() the way an idle uid does: same -ESRCH, same cost.
