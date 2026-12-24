@@ -1,0 +1,88 @@
+Subject: f2fs: refuse Android, data and obb names with an invisible character
+
+--- a/fs/libfs.c
++++ b/fs/libfs.c
+@@ -21,6 +21,7 @@
+ #include <linux/fs_context.h>
+ #include <linux/pseudo_fs.h>
+ #include <linux/fsnotify.h>
++#include <linux/ci_alias.h>
+ #include <linux/unicode.h>
+ #include <linux/fscrypt.h>
+ 
+@@ -1436,6 +1437,8 @@
+ 
+ 	if (!dir || !needs_casefold(dir))
+ 		goto fallback;
++	if (name->len > len && ci_hidden_alias(parent, name))
++		return 1;
+ 	/*
+ 	 * If the dentry name is stored in-line, then it may be concurrently
+ 	 * modified by a rename.  If this happens, the VFS will eventually retry
+--- a/fs/f2fs/namei.c
++++ b/fs/f2fs/namei.c
+@@ -9,6 +9,7 @@
+ #include <linux/f2fs_fs.h>
+ #include <linux/pagemap.h>
+ #include <linux/sched.h>
++#include <linux/ci_alias.h>
+ #include <linux/ctype.h>
+ #include <linux/random.h>
+ #include <linux/dcache.h>
+@@ -459,6 +460,11 @@
+ 
+ 	if (dentry->d_name.len > F2FS_NAME_LEN) {
+ 		err = -ENAMETOOLONG;
++		goto out;
++	}
++
++	if (IS_CASEFOLDED(dir) && ci_hidden_alias(dentry->d_parent, &dentry->d_name)) {
++		err = flags & LOOKUP_EXCL ? -EEXIST : -ENOENT;
+ 		goto out;
+ 	}
+ 
+--- /dev/null
++++ b/include/linux/ci_alias.h
+@@ -0,0 +1,42 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_CI_ALIAS_H
++#define _LINUX_CI_ALIAS_H
++
++#include <linux/dcache.h>
++#include <linux/fs.h>
++#include <linux/string.h>
++#include <linux/unicode.h>
++
++/*
++ * CVE-2024-43093: "Android", "data" or "obb" with an invisible character opens
++ * the real folder, but gets past the path checks of Android. Only these three
++ * names are refused. The name hash stays as it is, files keep opening.
++ */
++static inline bool ci_hidden_alias(const struct dentry *parent, const struct qstr *name)
++{
++#if IS_ENABLED(CONFIG_UNICODE)
++	static const struct qstr real[] = {
++		QSTR_INIT("android", 7), QSTR_INIT("data", 4), QSTR_INIT("obb", 3),
++	};
++	const struct super_block *sb = parent->d_sb;
++	unsigned int i;
++
++	for (i = 0; i < name->len && !(name->name[i] & 0x80); i++)
++		;
++	if (i == name->len || !sb->s_encoding)
++		return false;
++
++	for (i = 0; i < ARRAY_SIZE(real); i++) {
++		/* data and obb only inside Android */
++		if (i == 1 && (parent->d_name.len != 7 ||
++			       strncasecmp(READ_ONCE(parent->d_name.name), "android", 7)))
++			break;
++		if (name->len > real[i].len &&
++		    !utf8_strncasecmp(sb->s_encoding, name, &real[i]))
++			return true;
++	}
++#endif
++	return false;
++}
++
++#endif
