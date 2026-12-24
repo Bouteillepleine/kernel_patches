@@ -12,6 +12,7 @@ Repairs that need the tree as SUSFS left it, for every manager:
   file system, and open() checks the name after the file system looked it up too
 - folder listings are filtered by name where the inode number says nothing
 - fdinfo: a path that is too long no longer crashes, and no mount id of a hidden mount
+- sus_kstat shows the mount id the reader has, mountinfo no id of a hidden mount
 A tree without SUSFS is left alone. A shape it does not know is an error.
 """
 import os, re, subprocess, sys
@@ -287,6 +288,58 @@ def fdinfo():
         die("d_path() result is not tested for an error in " + " ".join(left))
 
 
+def kstat_mnt_id():
+    p = C + "/fs/stat.c"
+    s = read(p)
+    line = "stat->mnt_id = susfs_get_non_sus_mnt_id_from_mnt(real_mount("
+    if "STATX_SUS_KSTAT" not in s or line in s:
+        return
+    s = sub(s, r"(\tif \(stat->result_mask & \(STATX_SUS_KSTAT_FUSE \| STATX_SUS_KSTAT\)\) \{\n\t\tstat->result_mask &= [^\n]*\n)"
+               r"(?=(?:(?!^\}).)*?real_mount\((path(?:\.|->)mnt)\)->mnt_id;)",
+            r"\1\t\t" + line + r"\2));\n", "the sus_kstat branch of statx()", rx=True)
+    if "extern int susfs_get_non_sus_mnt_id_from_mnt(" not in s:
+        s = sub(s, r"^(extern bool susfs_is_inode_sus_kstat\([^\n]*\n)", r"\1extern int susfs_get_non_sus_mnt_id_from_mnt(struct mount *orig_mnt);\n",
+                "fs/stat.c", rx=True)
+    write(p, s)
+    print("sus_kstat: mount id of the reader")
+
+
+def mountinfo():
+    p = C + "/fs/proc_namespace.c"
+    s = read(p)
+    if "susfs_show_mountinfo(" in s and "susfs_get_non_sus_mnt_id_from_mnt(r->mnt_parent)" not in s:
+        b = body(s, "susfs_show_mountinfo", "fs/proc_namespace.c")
+        n = sub(b, "r->mnt_id, r->mnt_parent->mnt_id,", "r->mnt_id, susfs_get_non_sus_mnt_id_from_mnt(r->mnt_parent),", "susfs_show_mountinfo()")
+        n = sub(n, "\tif (IS_MNT_SHARED(r))\n", "\tif (IS_MNT_SHARED(r) && r->mnt_group_id < DEFAULT_KSU_MNT_GROUP_ID)\n", "susfs_show_mountinfo()")
+        n = sub(n, "\tif (IS_MNT_SLAVE(r)) {\n", "\tif (IS_MNT_SLAVE(r) && r->mnt_master->mnt_group_id < DEFAULT_KSU_MNT_GROUP_ID) {\n", "susfs_show_mountinfo()")
+        n = sub(n, "if (dom && dom != master)", "if (dom && dom != master && dom < DEFAULT_KSU_MNT_GROUP_ID)", "susfs_show_mountinfo()")
+        n = "extern int susfs_get_non_sus_mnt_id_from_mnt(struct mount *orig_mnt);\n" + n
+        write(p, s.replace(b, n))
+        print("mountinfo: no ids of hidden mounts")
+    p = C + "/fs/namespace.c"
+    s = read(p)
+    if "susfs_get_non_sus_mnt_id_unique_from_mnt(struct mount" in s and not re.search(r"statmount_mnt_basic\([^{]*\{(?:(?!^\}).)*susfs_", s, re.S | re.M):
+        b = body(s, "statmount_mnt_basic", "fs/namespace.c")
+        n = sub(b, "->mnt_master->mnt_group_id : 0;\n}\n", """->mnt_master->mnt_group_id : 0;
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	if (susfs_is_current_proc_umounted()) {
+		extern int susfs_get_non_sus_mnt_id_from_mnt(struct mount *orig_mnt);
+		extern u64 susfs_get_non_sus_mnt_id_unique_from_mnt(struct mount *orig_mnt);
+
+		s->sm.mnt_parent_id = susfs_get_non_sus_mnt_id_unique_from_mnt(m->mnt_parent);
+		s->sm.mnt_parent_id_old = susfs_get_non_sus_mnt_id_from_mnt(m->mnt_parent);
+		if (s->sm.mnt_peer_group >= DEFAULT_KSU_MNT_GROUP_ID)
+			s->sm.mnt_peer_group = 0;
+		if (s->sm.mnt_master >= DEFAULT_KSU_MNT_GROUP_ID)
+			s->sm.mnt_master = 0;
+	}
+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+}
+""", "statmount_mnt_basic()")
+        write(p, s.replace(b, n))
+        print("statmount: no ids of hidden mounts")
+
+
 show_guards()
 mount_ids()
 unlock_watch()
@@ -296,3 +349,5 @@ if "susfs_is_inode_sus_path" in read(C + "/fs/susfs.c"):
     namei()
     readdir()
     fdinfo()
+    kstat_mnt_id()
+    mountinfo()
