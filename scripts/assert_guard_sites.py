@@ -41,6 +41,7 @@ SITES = [
     ('fs/proc/base.c', 'proc_map_files_readdir', 'SUSFS_IS_INODE_SUS_MAP'),
     ('fs/namespace.c', 'lookup_mnt_in_ns', 'if (mnt->mnt_id >= DEFAULT_KSU_MNT_ID &&'),
     ('mm/memory.c', '__access_remote_vm', '(vma = vma_lookup(mm, addr)) && vma->vm_file'),
+    ('fs/namei.c', '__lookup_slow', '&susfs_fake_qstr_name, &fake_wq'),
     ('fs/namei.c', 'do_o_path', 'susfs_open_redirect_spoof_do_sys_openat'),
     ('fs/stat.c', 'vfs_statx', 'ksu_handle_stat'),
     ('fs/readdir.c', 'SYSCALL_DEFINE3:old_readdir', 'buf.sb = fd_file(f)->f_inode->i_sb;'),
