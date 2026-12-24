@@ -16,7 +16,7 @@ if not m or "ksu_sulog_capture_sucompat" not in m[0]:
     sys.exit(0)
 f = m[0]
 cap = re.search(r"^[ \t]*pending_sucompat = ksu_sulog_capture_sucompat\([^;]*;\n\n?", f, re.M)
-esc = re.search(r"^[ \t]*ret = escape_with_root_profile\(\);\n", f, re.M)
+esc = re.search(r"^[ \t]*ret = (?:current_euid\(\)\.val \? )?escape_with_root_profile\(\)(?: : 0)?;\n", f, re.M)
 if not cap or not esc:
     sys.exit("::error::fix_susfs_sulog: ksu_handle_execveat_sucompat() changed shape")
 if cap.start() > esc.start():
