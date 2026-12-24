@@ -797,6 +797,49 @@ def look_up_remote_vma(sections, tree):
     return 'mm/memory.c: __access_remote_vm() looks the vma up before the sus_map test'
 
 
+# __lookup_slow() hands one on-stack wait queue to two names. Waiters for the
+# first one are never taken off it, so the fake name needs a queue of its own.
+SLOW_DECL = '\tbool is_nd_flags_lookup_last = (flags & ND_FLAGS_LOOKUP_LAST);'
+FAKE_ALLOC = 'd_alloc_parallel(dir, &susfs_fake_qstr_name, &wq)'
+FAKE_FIXED = FAKE_ALLOC.replace('&wq', '&fake_wq')
+FAKE_DECL = '\tDECLARE_WAIT_QUEUE_HEAD_ONSTACK(fake_wq);'
+
+
+def split_fake_name_queue(sections, tree):
+    path = tree + '/fs/namei.c'
+    decl = calls = 0
+    for sec in sections:
+        if sec[1] != 'fs/namei.c':
+            continue
+        for h in sec[2]:
+            if SLOW_DECL not in added(h) and 'found_sus_path = true;\n\t\tgoto retry;' not in added(h) \
+                    and 'if (found_sus_path) {\n\t\t\t\t\tdentry = ' + FAKE_ALLOC not in added(h):
+                continue
+            for i, l in enumerate(h):
+                if l == '+' + SLOW_DECL:
+                    h[i:i + 1] = [l, '+' + FAKE_DECL]
+                    m = re.match(r'(@@ -\S+ \+\d+,)(\d+)( @@.*)', h[0], re.S)
+                    h[0] = m[1] + str(int(m[2]) + 1) + m[3]
+                    decl += 1
+                    break
+            for i, l in enumerate(h):
+                if l.startswith('+') and FAKE_ALLOC in l:
+                    h[i] = l.replace(FAKE_ALLOC, FAKE_FIXED)
+                    calls += 1
+    s = read(path)
+    span = function_span(s, '__lookup_slow')
+    body = s[span[0]:span[1]]
+    decl += body.count(SLOW_DECL)
+    calls += body.count(FAKE_ALLOC)
+    write(path, s[:span[0]] + body.replace(SLOW_DECL, SLOW_DECL + '\n' + FAKE_DECL)
+          .replace(FAKE_ALLOC, FAKE_FIXED) + s[span[1]:])
+    if not decl and not calls:
+        return None
+    if (decl, calls) != (1, 2):
+        sys.exit('__lookup_slow() is not the shape the wait queue fix knows: %d %d' % (decl, calls))
+    return 'fs/namei.c: __lookup_slow() has its own wait queue for the fake name'
+
+
 WINDOW = 80
 
 
@@ -1045,7 +1088,7 @@ def main():
         note = fn(tree)
         if note is not None and note != 'already present':
             repaired.append(note)
-    for fn in (declare_kallsyms_p, move_mnt_id_guard, look_up_remote_vma):
+    for fn in (declare_kallsyms_p, move_mnt_id_guard, look_up_remote_vma, split_fake_name_queue):
         note = fn(sections, tree)
         if note is not None:
             repaired.append(note)
