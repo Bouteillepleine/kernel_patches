@@ -12969,7 +12969,7 @@ index 000000000000..234768fc767a
 +	int enable_tmp, frame_per_sec_tmp, yield_headroom_tmp, cpu;
 +	unsigned long flags;
 +
-+	data = kmalloc(count + 1, GFP_KERNEL);
++	data = count < PAGE_SIZE ? kmalloc(count + 1, GFP_KERNEL) : NULL;
 +	if (!data)
 +		return -ENOMEM;
 +
