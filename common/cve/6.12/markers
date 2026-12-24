@@ -6,3 +6,4 @@
 0009-CVE-2025-40214|net/unix/garbage.c|fixed|unix_vertex_max_scc_index < vertex->scc_index
 0925-CVE-2026-46242|fs/eventpoll.c|fixed|^\tfile = epi_fget\(epi\);$
 0931-CVE-2026-23184|drivers/android/binder.c|requires|binder_netlink_report
+0933-CVE-2026-143222|net/unix/garbage.c|requires|^void unix_peek_fpl\(

@@ -7,3 +7,4 @@
 0928-CVE-2026-46242|fs/eventpoll.c|fixed|^\tfile = epi_fget\(epi\);$
 0929-CVE-2026-58828|drivers/dma-buf/dma-buf.c|fixed|compute_dmabuf_info\(
 0929-CVE-2026-58828|drivers/dma-buf/dma-buf.c|requires|task_dma_buf_info
+0934-CVE-2026-143222|net/unix/garbage.c|requires|^void unix_peek_fpl\(
