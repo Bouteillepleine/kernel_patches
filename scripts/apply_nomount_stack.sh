@@ -1166,6 +1166,11 @@ verify_ghost() {
     for f in show_vfsmnt show_mountinfo show_vfsstat; do
         infn "$d/fs/proc_namespace.c" "^static int $f" 'ghost_hidden_mount(mnt))' \
             "_ghost: the mount guard is not inside $f() -- /proc/self/{mounts,mountinfo} and /proc/self/mountstats are three renderings of the same mount list, and a module bind hidden from one of them while another still names it is a contradiction, not a cloak"
+        # the copies SUSFS switches to, patched by the postsusfs step
+        if [ "$(statfs_state)" != deferred ] && grep -q "^static int susfs_$f(" "$d/fs/proc_namespace.c"; then
+            infn "$d/fs/proc_namespace.c" "^static int susfs_$f" 'ghost_hidden_mount(mnt))' \
+                "_ghost: the mount guard is not inside susfs_$f() -- turning on hide_sus_mnts_for_non_su_procs shows apps the module binds again"
+        fi
     done
     # statmount(2)/listmount(2) exist from 6.8 and reach none of the three
     # fs/proc_namespace.c show handlers the mountinfo guard patches. apply_optional is
@@ -1449,6 +1454,8 @@ do_postsusfs() {
         echo "postsusfs: SUSFS left no setprocattr hook in either tree, so there is no attr/current asymmetry to equalise; the sepolicy cloak is carried by the common-kernel _hook patches"
     setprocattr_mark decided
     echo "::endgroup::"
+    python3 -I "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/fix_susfs_runtime.py" "$COMMON_KERNEL_FOLDER" "${KSU_FOLDER:-}" ||
+        die "postsusfs: the SUSFS repairs did not fit"
 }
 
 do_hook() {
