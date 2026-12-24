@@ -10,6 +10,7 @@ Repairs that need the tree as SUSFS left it, for every manager:
   working after the kernel freed the inode, and an app sees its own Android/data folder
 - a hidden name is answered with an empty dentry of its own, which never reaches the
   file system, and open() checks the name after the file system looked it up too
+- a path below a hidden file is answered like one below a missing name
 - folder listings are filtered by name where the inode number says nothing
 - fdinfo: a path that is too long no longer crashes, and no mount id of a hidden mount
 - sus_kstat shows the mount id the reader has, mountinfo no id of a hidden mount
@@ -230,6 +231,13 @@ def namei():
             PATH_ON + r"\tif (unlikely(child->d_name.name[0] == '/')) {\n\t\tint error = \1;\n\n\t\treturn error ? error : -EACCES;\n\t}\n" + PATH_OFF +
             r"\treturn \1;\n}\n", "may_create()", rx=True)
     s = s.replace(b, n)
+    # "hidden/x" of a hidden file: a missing name answers ENOENT, not ENOTDIR
+    if not re.search(r"^PATCHLEVEL *= *18$", read(C + "/Makefile"), re.M):
+        b = body(s, "link_path_walk", "fs/namei.c")
+        n = sub(b, r"(if \(unlikely\(!d_can_lookup\(nd->path\.dentry\)\)\) \{\n(?:(?!^\t\t\}).)*?)(\t\t\treturn -ENOTDIR;\n)",
+                r"\1" + PATH_ON + "\t\t\tif (nd->path.dentry->d_inode &&\n\t\t\t\tsusfs_is_inode_sus_path(nd->path.dentry->d_inode))\n"
+                "\t\t\t\treturn -ENOENT;\n" + PATH_OFF + r"\2", "link_path_walk()", rx=True)
+        s = s.replace(b, n)
     if re.search(r"found_sus_path = true|, &susfs_fake_qstr_name, &", s):
         die("fs/namei.c still looks up the fake name")
 

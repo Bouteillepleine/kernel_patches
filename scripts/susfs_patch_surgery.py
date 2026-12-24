@@ -7,7 +7,7 @@ usage: susfs_patch_surgery.py [--drop <file>]... <patch> <tree-root> [<file:hunk
        susfs_patch_surgery.py --drop-only --drop <file>... <patch> <tree-root>
 
 --drop removes every hunk of that file from the patch: the tree keeps its own
-version (selinuxfs.c, where the KSU side and NoMount already own the hiding).
+version (selinuxfs.c on 6.18 and for BakaSU).
 Each <file:hunk> is a hunk `patch --dry-run` rejected. A rejected hunk is
 dropped from the patch and its additions re-inserted into the tree. Two kinds
 of drift are absorbed:
