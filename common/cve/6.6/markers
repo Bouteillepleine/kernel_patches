@@ -3,3 +3,7 @@
 0917-CVE-2026-99491|drivers/hid/wacom_wac.c|fixed|wacom_report_touch_mute\(
 0918-CVE-2026-99490|drivers/hid/wacom_wac.c|fixed|pen = rcu_dereference\(wacom->shared->pen\)
 0026-CVE-2026-53163|kernel/locking/rtmutex.c|fixed|never enqueued
+0923-CVE-2026-43503|net/core/gro.c|fixed|SKBFL_SHARED_FRAG
+0928-CVE-2026-46242|fs/eventpoll.c|fixed|^\tfile = epi_fget\(epi\);$
+0929-CVE-2026-58828|drivers/dma-buf/dma-buf.c|fixed|compute_dmabuf_info\(
+0929-CVE-2026-58828|drivers/dma-buf/dma-buf.c|requires|task_dma_buf_info
