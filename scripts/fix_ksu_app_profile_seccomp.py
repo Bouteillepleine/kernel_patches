@@ -62,6 +62,7 @@ import sys
 # app_profile.c is the su escape: upstream drops the filter there, so a root
 # shell can call insmod, swapon or date -s. The app itself keeps its filter.
 FILES = ("kernel/hook/setuid_hook.c",)
+APP_PROFILE = "kernel/policy/app_profile.c"
 INCLUDE = '#include "infra/seccomp_cache.h"\n'
 
 SYSCALLS = (
@@ -87,6 +88,11 @@ GUARDED = re.compile(
 BARE = re.compile(r"^([ \t]*)disable_seccomp\(\);[ \t]*$", re.M)
 EXTERN = re.compile(r"^extern void disable_seccomp\(void\);\n", re.M)
 DEFN = re.compile(r"^(?:static )?void disable_seccomp\(void\)\s*\n\{", re.M)
+
+SIGHAND_66 = re.compile(
+    r"(KERNEL_VERSION\(6, 6, 0\)[^\n]*\n(?:(?![ \t]*#)[^\n]*\n)*?)"
+    r"[ \t]*fake->sighand = NULL;[ \t]*\n")
+RELEASE = re.compile(r"^void seccomp_filter_release\(.*?^}", re.M | re.S)
 
 
 def die(msg):
@@ -127,10 +133,34 @@ def ensure_include(text, path):
     return text[:m.end()] + INCLUDE + text[m.end():]
 
 
+def fix_66_sighand(root):
+    """SUSFS clears fake->sighand on every 6.6, a panic where the release takes its lock."""
+    path = os.path.join(root, APP_PROFILE)
+    if not os.path.isfile(path):
+        return
+    s = io.open(path, encoding="utf-8", newline="").read()
+    if not SIGHAND_66.search(s):
+        return
+    src = os.path.join(root, "..", "common", "kernel", "seccomp.c")
+    if not os.path.isfile(src):
+        die("no %s to check seccomp_filter_release() in" % src)
+    m = RELEASE.search(io.open(src, encoding="utf-8").read())
+    if not m:
+        die("no seccomp_filter_release() in %s" % src)
+    if "->sighand->siglock" not in m.group(0):
+        return
+    s = SIGHAND_66.sub(r"\1", s)
+    if SIGHAND_66.search(s):
+        die("fake->sighand is still cleared on 6.6 in %s" % APP_PROFILE)
+    io.open(path, "w", encoding="utf-8", newline="").write(s)
+    print("   %s: 6.6 keeps fake->sighand" % APP_PROFILE)
+
+
 def main():
     if len(sys.argv) != 2:
         die("usage: fix_ksu_app_profile_seccomp.py <ksu-dir>")
     root = sys.argv[1]
+    fix_66_sighand(root)
 
     present = [p for p in FILES if os.path.isfile(os.path.join(root, p))]
     if not present:
