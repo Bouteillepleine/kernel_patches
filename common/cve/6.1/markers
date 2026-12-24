@@ -12,3 +12,6 @@
 0032-CVE-2026-53163|kernel/locking/rtmutex.c|fixed|never enqueued
 0045-CVE-2026-23394|Makefile|minsub|141
 0045-CVE-2026-23394|net/unix/garbage.c|fixed|^void unix_peek_fpl\(
+0925-CVE-2026-46242|fs/eventpoll.c|fixed|^\tfile = epi_fget\(epi\);$
+0926-CVE-2026-58828|drivers/dma-buf/dma-buf.c|fixed|compute_dmabuf_info\(
+0926-CVE-2026-58828|drivers/dma-buf/dma-buf.c|requires|task_dma_buf_info
