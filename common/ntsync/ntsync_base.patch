@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..d95c737
 --- /dev/null
 +++ b/drivers/misc/ntsync.c
-@@ -0,0 +1,1272 @@
+@@ -0,0 +1,1277 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ntsync.c - Kernel driver for NT synchronization primitives
@@ -1216,6 +1216,7 @@ index 0000000..d95c737
 +
 +static void ntsync_fix_perms_worker(struct work_struct *work)
 +{
++    static int tries;
 +    struct path path;
 +    char *ctx = "u:object_r:gpu_device:s0";
 +    if (!kern_path("/dev/ntsync", LOOKUP_FOLLOW, &path)) {
@@ -1232,6 +1233,10 @@ index 0000000..d95c737
 +            pr_info("ntsync: Applied 0666 and gpu_device context\n");
 +        }
 +        path_put(&path);
++    } else if (++tries < 60) {
++        schedule_delayed_work(&ntsync_perm_work, HZ);
++    } else {
++        pr_warn("ntsync: no /dev/ntsync, access not set\n");
 +    }
 +}
 +
