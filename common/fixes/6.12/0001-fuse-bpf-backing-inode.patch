@@ -1,0 +1,103 @@
+From 6620c902b35ede61063f9cb6be586e9e61f661e2 Mon Sep 17 00:00:00 2001
+From: Sandeep Dhavale <dhavale@google.com>
+Date: Fri, 4 Sep 2026 14:26:00 -0700
+Subject: [PATCH] ANDROID: fuse-bpf: atomic backing inode swap and refcount fix
+
+Under FUSE_PARALLEL_DIROPS, multiple concurrent lookups of
+case-insensitive variants for the same directory (such as
+Android/data) can simultaneously reach fuse_handle_backing() with the
+shared &fi->backing_inode pointer.
+
+Previously, fuse_handle_backing() handled backing inode updates with
+unlocked, non-atomic pointer assignments and refcount manipulations:
+
+1. In FUSE_ACTION_REPLACE:
+   iput(*backing_inode) was called before acquiring ihold() on the
+   new backing inode. If the new inode was identical to the old
+   inode, or if concurrent threads executed the replace arm, the
+   inode's i_count could transiently drop to 0. This allowed the
+   VFS LRU shrinker (inode_lru_isolate) to isolate and evict a live
+   backing inode while it was still referenced, resulting in a kernel
+   use-after-free. Furthermore, an unlocked read-modify-write on
+   *backing_inode raced with concurrent readers and replacers.
+
+2. In FUSE_ACTION_REMOVE:
+   iput(*backing_inode) followed by *backing_inode = NULL was executed
+   without serialization. Concurrent lookups receiving
+   FUSE_ACTION_REMOVE both observed the non-NULL pointer and both
+   invoked iput(*backing_inode), causing a double-iput refcount
+   underflow and use-after-free on the underlying filesystem inode.
+   Additionally, backing_inode was not checked for NULL before
+   dereference.
+
+Fix these issues by:
+1. In FUSE_ACTION_REPLACE, acquiring ihold(new_inode) before swapping
+   the pointer, and performing an atomic xchg(backing_inode, new_inode)
+   before calling iput(old_inode). This guarantees that i_count never
+   transiently drops to 0 when re-assigning the same inode, and
+   serializes concurrent swaps so each reference is accounted for.
+2. In FUSE_ACTION_REMOVE, performing an atomic
+   xchg(backing_inode, NULL) and calling iput(old_inode) on the
+   returned pointer. Concurrent callers receive NULL on subsequent
+   exchanges, making iput(NULL) a safe no-op and preventing any
+   double-iput. Also add a NULL check on backing_inode.
+
+Bug: 517378152
+Bug: 517377876
+Bug: 517377520
+Signed-off-by: Sandeep Dhavale <dhavale@google.com>
+Change-Id: I6df929f83b1c630c22e602efdbf43afcc3142f38
+(cherry picked from commit 73f3a7c1489111f5a1ce8e26db72118822b222f8)
+Signed-off-by: Lee Jones <joneslee@google.com>
+---
+ fs/fuse/backing.c | 22 +++++++++++++++-------
+ 1 file changed, 15 insertions(+), 7 deletions(-)
+
+diff --git a/fs/fuse/backing.c b/fs/fuse/backing.c
+index 2d241da40fbab4912ef329f281ba15c3365293a7..d4a25324000cd1a2d06d3d2a2662b641c500c6d2 100644
+--- a/fs/fuse/backing.c
++++ b/fs/fuse/backing.c
+@@ -1196,25 +1196,33 @@ int fuse_handle_backing(struct fuse_entry_bpf *feb, struct inode **backing_inode
+ 		/* backing inode/path are added in fuse_lookup_backing */
+ 		break;
+ 
+-	case FUSE_ACTION_REMOVE:
+-		iput(*backing_inode);
+-		*backing_inode = NULL;
++	case FUSE_ACTION_REMOVE: {
++		struct inode *old_inode = NULL;
++
++		if (backing_inode)
++			old_inode = xchg(backing_inode, NULL);
++		iput(old_inode);
+ 		path_put(backing_path);
+ 		*backing_path = (struct path) { };
+ 		break;
++	}
+ 
+ 	case FUSE_ACTION_REPLACE: {
+ 		struct file *backing_file = feb->backing_file;
++		struct inode *new_inode;
++		struct inode *old_inode = NULL;
+ 
+ 		if (!backing_file)
+ 			return -EINVAL;
+ 		if (IS_ERR(backing_file))
+ 			return PTR_ERR(backing_file);
+ 
+-		if (backing_inode)
+-			iput(*backing_inode);
+-		*backing_inode = backing_file->f_inode;
+-		ihold(*backing_inode);
++		new_inode = backing_file->f_inode;
++		if (backing_inode) {
++			ihold(new_inode);
++			old_inode = xchg(backing_inode, new_inode);
++			iput(old_inode);
++		}
+ 
+ 		path_put(backing_path);
+ 		*backing_path = backing_file->f_path;
+-- 
+2.43.0
+

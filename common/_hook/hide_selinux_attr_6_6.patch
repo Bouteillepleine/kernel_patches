@@ -1,34 +1,50 @@
 --- a/security/selinux/hooks.c
 +++ b/security/selinux/hooks.c
-@@ -3212,6 +3212,16 @@ static int selinux_inode_setxattr(struct
+@@ -3212,6 +3212,24 @@ static int selinux_inode_setxattr(struct
  	if (rc)
  		return rc;
  
 +	if (__kuid_val(current_uid()) >= 2000 && size && value) {
++		static const char *const hidden[] = {
++			":ksu:", ":ksu_file:", ":lsposed_file:", ":zygisk_file:"
++		};
 +		size_t hidden_len = strnlen(value, size);
++		char *hit = NULL, *p;
++		int i;
 +
-+		if (strnstr(value, ":ksu:", hidden_len) ||
-+		    strnstr(value, ":ksu_file:", hidden_len) ||
-+		    strnstr(value, ":lsposed_file:", hidden_len) ||
-+		    strnstr(value, ":zygisk_file:", hidden_len))
-+			return -EINVAL;
++		/* No early return and no early exit: both are measurable. */
++		for (i = 0; i < ARRAY_SIZE(hidden); i++) {
++			p = strnstr(value, hidden[i], hidden_len);
++			if (p)
++				hit = p;
++		}
++		if (hit)
++			hit[1] = '#';
 +	}
 +
  	rc = security_context_to_sid(value, size, &newsid,
  				     GFP_KERNEL);
  	if (rc == -EINVAL) {
-@@ -6408,6 +6418,16 @@ static int selinux_setprocattr(const cha
+@@ -6408,6 +6426,24 @@ static int selinux_setprocattr(const cha
  	if (error)
  		return error;
  
 +	if (__kuid_val(current_uid()) >= 2000 && size && value) {
++		static const char *const hidden[] = {
++			":ksu:", ":ksu_file:", ":lsposed_file:", ":zygisk_file:"
++		};
 +		size_t hidden_len = strnlen(value, size);
++		char *hit = NULL, *p;
++		int i;
 +
-+		if (strnstr(value, ":ksu:", hidden_len) ||
-+		    strnstr(value, ":ksu_file:", hidden_len) ||
-+		    strnstr(value, ":lsposed_file:", hidden_len) ||
-+		    strnstr(value, ":zygisk_file:", hidden_len))
-+			return -EINVAL;
++		/* No early return and no early exit: both are measurable. */
++		for (i = 0; i < ARRAY_SIZE(hidden); i++) {
++			p = strnstr(value, hidden[i], hidden_len);
++			if (p)
++				hit = p;
++		}
++		if (hit)
++			hit[1] = '#';
 +	}
 +
  	/* Obtain a SID for the context, if one was specified. */

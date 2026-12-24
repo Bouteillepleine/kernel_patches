@@ -1,35 +1,50 @@
 --- a/security/selinux/hooks.c
 +++ b/security/selinux/hooks.c
-@@ -3256,6 +3256,16 @@ static int selinux_inode_setxattr(struct
+@@ -3256,6 +3256,24 @@ static int selinux_inode_setxattr(struct
  	if (rc)
  		return rc;
  
 +	if (__kuid_val(current_uid()) >= 2000 && size && value) {
++		static const char *const hidden[] = {
++			":ksu:", ":ksu_file:", ":lsposed_file:", ":zygisk_file:"
++		};
 +		size_t hidden_len = strnlen(value, size);
++		char *hit = NULL, *p;
++		int i;
 +
-+		if (strnstr(value, ":ksu:", hidden_len) ||
-+		    strnstr(value, ":ksu_file:", hidden_len) ||
-+		    strnstr(value, ":lsposed_file:", hidden_len) ||
-+		    strnstr(value, ":zygisk_file:", hidden_len))
-+			return -EINVAL;
++		/* No early return and no early exit: both are measurable. */
++		for (i = 0; i < ARRAY_SIZE(hidden); i++) {
++			p = strnstr(value, hidden[i], hidden_len);
++			if (p)
++				hit = p;
++		}
++		if (hit)
++			hit[1] = '#';
 +	}
 +
  	rc = security_context_to_sid(value, size, &newsid,
  				     GFP_KERNEL);
  	if (rc == -EINVAL) {
-@@ -6462,6 +6472,16 @@ static int selinux_lsm_setattr(u64 attr,
+@@ -6462,6 +6480,23 @@ static int selinux_lsm_setattr(u64 attr,
  			str[size-1] = 0;
  			size--;
  		}
-+		{
++		if (__kuid_val(current_uid()) >= 2000 && size && value) {
++			static const char *const hidden[] = {
++				":ksu:", ":ksu_file:", ":lsposed_file:", ":zygisk_file:"
++			};
 +			size_t hidden_len = strnlen(value, size);
++			char *hit = NULL, *p;
++			int i;
 +
-+			if (__kuid_val(current_uid()) >= 2000 &&
-+			    (strnstr(value, ":ksu:", hidden_len) ||
-+			     strnstr(value, ":ksu_file:", hidden_len) ||
-+			     strnstr(value, ":lsposed_file:", hidden_len) ||
-+			     strnstr(value, ":zygisk_file:", hidden_len)))
-+				return -EINVAL;
++			/* No early return and no early exit: both are measurable. */
++			for (i = 0; i < ARRAY_SIZE(hidden); i++) {
++				p = strnstr(value, hidden[i], hidden_len);
++				if (p)
++					hit = p;
++			}
++			if (hit)
++				hit[1] = '#';
 +		}
  		error = security_context_to_sid(value, size,
  						&sid, GFP_KERNEL);

@@ -319,7 +319,7 @@ index d559f63..52bf7f2 100644
   */
  #include "sched.h"
  
-@@ -90,6 +93,88 @@ static unsigned int normalized_sysctl_sched_wakeup_granularity	= 1000000UL;
+@@ -90,6 +93,89 @@ static unsigned int normalized_sysctl_sched_wakeup_granularity	= 1000000UL;
  
  const_debug unsigned int sysctl_sched_migration_cost	= 500000UL;
  
@@ -369,7 +369,8 @@ index d559f63..52bf7f2 100644
 +	prio = p->static_prio - MAX_RT_PRIO;
 +	prev_prio = min(39, prio + se->bore->burst_score);
 +
-+	se->bore->burst_score = se->bore->burst_penalty >> 2;
++	se->bore->burst_score = likely(sched_bore) && !(p->flags & PF_KTHREAD) ?
++				se->bore->burst_penalty >> 2 : 0;
 +
 +	new_prio = min(39, prio + se->bore->burst_score);
 +	if (new_prio != prev_prio && !task_has_idle_policy(p)) {
@@ -408,7 +409,7 @@ index d559f63..52bf7f2 100644
  int sched_thermal_decay_shift;
  static int __init setup_sched_thermal_decay_shift(char *str)
  {
-@@ -680,7 +765,6 @@ static inline u64 calc_delta_fair(u64 delta, struct sched_entity *se)
+@@ -680,7 +766,6 @@ static inline u64 calc_delta_fair(u64 delta, struct sched_entity *se)
  {
  	if (unlikely(se->load.weight != NICE_0_LOAD))
  		delta = __calc_delta(delta, NICE_0_LOAD, &se->load);
@@ -416,7 +417,7 @@ index d559f63..52bf7f2 100644
  	return delta;
  }
  
-@@ -880,7 +964,15 @@ static void update_curr(struct cfs_rq *cfs_rq)
+@@ -880,7 +965,15 @@ static void update_curr(struct cfs_rq *cfs_rq)
  	curr->sum_exec_runtime += delta_exec;
  	schedstat_add(cfs_rq->exec_clock, delta_exec);
  
@@ -432,7 +433,7 @@ index d559f63..52bf7f2 100644
  	update_min_vruntime(cfs_rq);
  
  	if (entity_is_task(curr)) {
-@@ -7529,24 +7629,31 @@ static void yield_task_fair(struct rq *rq)
+@@ -7529,24 +7630,31 @@ static void yield_task_fair(struct rq *rq)
  	/*
  	 * Are we the only task in the tree?
  	 */
@@ -477,7 +478,7 @@ index d559f63..52bf7f2 100644
  
  	set_skip_buddy(se);
  }
-@@ -11139,6 +11246,9 @@ static void task_fork_fair(struct task_struct *p)
+@@ -11139,6 +11247,9 @@ static void task_fork_fair(struct task_struct *p)
  		update_curr(cfs_rq);
  		se->vruntime = curr->vruntime;
  	}
@@ -522,7 +523,7 @@ index 2a675fb..a32fbdf 100644
 +		.maxlen		= sizeof(u8),
 +		.mode		= 0644,
 +		.proc_handler = proc_dou8vec_minmax,
-+		.extra1		= SYSCTL_ONE,
++		.extra1		= SYSCTL_ZERO,
 +		.extra2		= SYSCTL_ONE,
 +	},
 +	{

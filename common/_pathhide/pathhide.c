@@ -44,6 +44,10 @@ static int  ph_nrules;
  */
 static DEFINE_SPINLOCK(ph_lock);
 
+/* A rule that starts with '/' names a place and matches from the start of the
+ * path. Anywhere else an app could plant it in a path of its own (a memfd or a
+ * file named .../data/adb/x) and see its own mapping vanish.
+ */
 static bool ph_match_str(const char *path)
 {
 	unsigned long flags;
@@ -52,7 +56,8 @@ static bool ph_match_str(const char *path)
 
 	spin_lock_irqsave(&ph_lock, flags);
 	for (i = 0; i < ph_nrules; i++) {
-		if (strstr(path, ph_rules[i])) {
+		if (ph_rules[i][0] == '/' ? str_has_prefix(path, ph_rules[i]) :
+		    strstr(path, ph_rules[i]) != NULL) {
 			hit = true;
 			break;
 		}
@@ -136,14 +141,40 @@ static bool ph_memo_match(struct ph_vm_memo *m, struct file *file)
 	return m->hit;
 }
 
-unsigned long pathhide_hidden_vm_pages(struct mm_struct *mm)
+/* The classes vm_stat_account() sorts pages into. */
+static void ph_count(struct vm_area_struct *vma, unsigned long *pages,
+		     unsigned long *exec, unsigned long *data)
+{
+	unsigned long n = vma_pages(vma);
+
+	*pages += n;
+	if ((vma->vm_flags & (VM_EXEC | VM_WRITE | VM_STACK)) == VM_EXEC)
+		*exec += n;
+	else if ((vma->vm_flags & (VM_WRITE | VM_SHARED | VM_STACK)) == VM_WRITE)
+		*data += n;
+}
+
+/* Kept off system services: the walk below waits for the target's mmap_lock, and
+ * lmkd reads statm and status of the process it is about to kill.
+ */
+static bool ph_reader_is_app(void)
+{
+	return from_kuid(&init_user_ns, current_euid()) % 100000 >= 10000;
+}
+
+unsigned long pathhide_hidden_vm_pages(struct mm_struct *mm, unsigned long *exec,
+				       unsigned long *data)
 {
 	struct vm_area_struct *vma;
 	struct ph_vm_memo memo = { NULL, false };
-	unsigned long pages = 0;
+	unsigned long pages = 0, x = 0, d = 0;
 	unsigned long rss, total, peak, peak_rss, room, peak_room, slack;
 
-	if (!mm || !ph_active())
+	if (exec)
+		*exec = 0;
+	if (data)
+		*data = 0;
+	if (!mm || !ph_active() || !ph_reader_is_app())
 		return 0;
 	if (mmap_read_lock_killable(mm))
 		return 0;
@@ -153,12 +184,12 @@ unsigned long pathhide_hidden_vm_pages(struct mm_struct *mm)
 
 		for_each_vma(vmi, vma)
 			if (vma->vm_file && ph_memo_match(&memo, vma->vm_file))
-				pages += vma_pages(vma);
+				ph_count(vma, &pages, &x, &d);
 	}
 #else
 	for (vma = mm->mmap; vma; vma = vma->vm_next)
 		if (vma->vm_file && ph_memo_match(&memo, vma->vm_file))
-			pages += vma_pages(vma);
+			ph_count(vma, &pages, &x, &d);
 #endif
 	rss = get_mm_counter(mm, MM_FILEPAGES) + get_mm_counter(mm, MM_SHMEMPAGES) +
 	      get_mm_counter(mm, MM_ANONPAGES);
@@ -166,6 +197,10 @@ unsigned long pathhide_hidden_vm_pages(struct mm_struct *mm)
 	peak = mm->hiwater_vm < total ? total : mm->hiwater_vm;
 	peak_rss = mm->hiwater_rss < rss ? rss : mm->hiwater_rss;
 	mmap_read_unlock(mm);
+	if (exec)
+		*exec = x;
+	if (data)
+		*data = d;
 
 	/* The callers subtract this from VmSize, VmPeak and statm's size while
 	 * leaving RSS alone on purpose -- but VmRSS <= VmSize and VmHWM <=

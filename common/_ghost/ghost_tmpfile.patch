@@ -1,0 +1,17 @@
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -3702,4 +3702,14 @@
+ 		return error;
+ 	error = mnt_want_write(path.mnt);
++	{
++		extern bool ghost_hidden_path(const struct path *gp);
++
++		if (unlikely(ghost_hidden_path(&path))) {
++			if (!error)
++				mnt_drop_write(path.mnt);
++			error = -ENOENT;
++			goto out;
++		}
++	}
+ 	if (unlikely(error))
+ 		goto out;

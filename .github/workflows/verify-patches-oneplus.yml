@@ -248,6 +248,10 @@ jobs:
               gfam "$GC" ghost_chmod.patch ghost_chmod_5_10.patch
               gfam ghost_create.patch ghost_create.patch
               gfam ghost_chown.patch ghost_chown.patch
+              gfam ghost_chdir.patch ghost_chdir.patch
+              gfam ghost_inotify.patch ghost_inotify.patch
+              gfam ghost_tmpfile.patch ghost_tmpfile.patch
+              gfam ghost_pidns.patch ghost_pidns.patch
               gfam ghost_access.patch ghost_access.patch
               gfam ghost_open.patch ghost_open.patch
               gfam ghost_build_integration.patch ghost_build_integration.patch

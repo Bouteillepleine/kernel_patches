@@ -300,8 +300,11 @@ do_verify() {
     # OPEN_REDIRECT calls VMA_PAD_START() and __fold_filemap_fixup_entry(), which
     # only exist on GKI branches carrying Google's page-size-migration work.
     before="$(md5sum "$tm" | cut -d' ' -f1)"
-    sed -i -E 's@^([[:blank:]]{3,})end = VMA_PAD_START\(vma\);[[:blank:]]*$@\1end = vma->vm_end;@' "$tm"
-    sed -i -E '/^[[:blank:]]{3,}__fold_filemap_fixup_entry\(/d' "$tm"
+    # Where it exists, a redirected library needs both or its lines overlap.
+    grep -rqs 'define VMA_PAD_START' include/linux/ ||
+        sed -i -E 's@^([[:blank:]]{3,})end = VMA_PAD_START\(vma\);[[:blank:]]*$@\1end = vma->vm_end;@' "$tm"
+    grep -rqs '__fold_filemap_fixup_entry(' include/linux/ ||
+        sed -i -E '/^[[:blank:]]{3,}__fold_filemap_fixup_entry\(/d' "$tm"
     # ...and returns early on __VM_NO_COMPAT, which 6.18 removed along with the
     # stock check that block mirrors.
     if ! grep -rqs 'define __VM_NO_COMPAT' include/ arch/arm64/include/; then
