@@ -234,8 +234,10 @@ jobs:
           done < pairs.txt
 
           out=""
-          for kv in 5.10 5.15 6.1 6.6 6.12; do
-            row=$(awk -v k="$kv" '$1==k' map.txt | sort -k2,2n -k3,3r | head -1)
+          for kv in 5.10 5.15 6.1 6.1-qcom 6.6 6.12; do
+            # 6.1 ranks MediaTek first (Qualcomm pins shas), so Qualcomm gets its own leg.
+            row=$(awk -v k="${kv%-qcom}" -v q="${kv#"${kv%-qcom}"}" \
+              '$1==k && (q=="" || $3 ~ /_common_oneplus_sm/)' map.txt | sort -k2,2n -k3,3r | head -1)
             pick=$(printf '%s' "$row" | cut -d' ' -f4-)
             if [ -n "$pick" ]; then
               out="${out}${kv}=${pick};"
@@ -264,6 +266,10 @@ jobs:
       fail-fast: false
       matrix:
         version: [android12-5.10, android13-5.15, android14-6.1, android15-6.6, android16-6.12]
+        soc: ['']
+        include:
+          - version: android14-6.1
+            soc: -qcom
     steps:
       - uses: actions/checkout@v6
       - name: Gate
@@ -279,7 +285,10 @@ jobs:
         run: |
           set -eu
           V="${{ matrix.version }}"; KV="${V#*-}"
-          entry=$(printf '%s' "$MAP" | tr ';' '\n' | grep "^${KV}=" | head -1 | cut -d= -f2- || true)
+          entry=$(printf '%s' "$MAP" | tr ';' '\n' | grep "^${KV}${{ matrix.soc }}=" | head -1 | cut -d= -f2- || true)
+          if [ -z "$entry" ] && [ -n "${{ matrix.soc }}" ]; then
+            echo "::error::the fleet pins no Qualcomm $KV tree"; exit 1
+          fi
           if [ -n "$entry" ]; then
             c="${entry%%|*}"; d="${entry#*|}"
             rev="${c##*@}"
@@ -341,14 +350,23 @@ jobs:
         run: |
           set -e
           mkdir -p tree
+          get() {  # url rev dir; -b takes no sha
+            if [[ "$2" =~ ^[0-9a-f]{40}$ ]]; then
+              git init -q "$3"
+              git -C "$3" fetch -q --depth=1 "$1" "$2"
+              git -C "$3" checkout -q FETCH_HEAD
+            else
+              git clone --depth=1 -b "$2" "$1" "$3"
+            fi
+          }
           # Manifest layout: modules/devicetree at "./", common at
           # "kernel_platform/common". The common tree's kernel/oplus_cpu symlink
           # (../../../vendor or ../../../../vendor) only resolves with both in place.
           if [ -n "${{ steps.src.outputs.durl }}" ]; then
-            git clone --depth=1 -b "${{ steps.src.outputs.drev }}" "${{ steps.src.outputs.durl }}" tree
+            get "${{ steps.src.outputs.durl }}" "${{ steps.src.outputs.drev }}" tree
           fi
           mkdir -p tree/kernel_platform
-          git clone --depth=1 -b "${{ steps.src.outputs.crev }}" "${{ steps.src.outputs.curl_ }}" tree/kernel_platform/common
+          get "${{ steps.src.outputs.curl_ }}" "${{ steps.src.outputs.crev }}" tree/kernel_platform/common
           # MediaTek trees target ../../vendor, Qualcomm ../../../vendor; bridge the shallow form.
           ln -sfn ../vendor tree/kernel_platform/vendor
           K="$PWD/tree/kernel_platform/common"

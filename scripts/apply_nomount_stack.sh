@@ -496,6 +496,12 @@ verify_hookless() {
       END { exit !(a && b && c && a < b && b < c) }' "$d/fs/xattr.c" ||
         die "_hookless: the fs/xattr.c guard is missing or not between security_inode_getxattr() and the security.* branch -- a hidden app can still read security.selinux on a file it cannot open"
     fi
+    if grep -q 'vfs_map_meta_override' "$d/fs/nomount.c"; then
+        calls "$d/fs/proc/task_mmu.c" show_map_vma vfs_map_meta_override 1
+    fi
+    if grep -q 'nm_open_gate(const struct path' "$d/fs/nomount.c"; then
+        calls "$d/fs/namei.c" do_open nm_open_gate 1
+    fi
     if grep -q 'nm_fionread_isize' "$d/fs/nomount.c" 2>/dev/null; then
     awk '/^\tcase [A-Z_0-9]+:/ { c=$2 } /nm_fionread_isize\(filp, inode\)/ { n++; if (c != "FIONREAD:") bad=1 }
          END { exit !(n == 1 && !bad) }' "$d/fs/ioctl.c" ||
@@ -956,9 +962,21 @@ verify_pathhide() {
     infn "$d/mm/mincore.c" '^static long do_mincore' 'pathhide_match_file'         "_pathhide: the mincore(2) guard is not inside do_mincore(). It has to sit before can_do_mincore(), which answers resident-for-everything by memset for a file the caller cannot write."
     infn "$d/fs/proc/task_mmu.c" '^void task_mem' 'pathhide_hidden_vm_pages'         "_pathhide: the VmSize/VmPeak deduction is not inside task_mem() -- summing the visible maps ranges against VmSize is exact arithmetic, which is what makes it worth closing while RSS is deliberately left alone"
     infn "$d/fs/proc/task_mmu.c" '^unsigned long task_statm' 'pathhide_hidden_vm_pages'         "_pathhide: the statm size deduction is not inside task_statm()"
+    local f
+    for f in show_map show_smap show_smaps_rollup show_numa_map pagemap_pmd_range; do
+        calls "$d/fs/proc/task_mmu.c" "$f" pathhide_match_file 1
+    done
+    calls "$d/fs/proc/task_mmu.c" task_mem pathhide_hidden_vm_pages 1
+    calls "$d/fs/proc/task_mmu.c" task_statm pathhide_hidden_vm_pages 1
+    for f in map_files_get_link proc_map_files_lookup proc_map_files_readdir; do
+        calls "$d/fs/proc/base.c" "$f" pathhide_match_file 1
+    done
+    calls "$d/mm/mincore.c" do_mincore pathhide_match_file 1
     # PAGEMAP_SCAN landed in 6.7, so only 6.12 and 6.18 have a second residency window.
     case "$KERNEL_VER" in
     6.12 | 6.18)
+        calls "$d/fs/proc/task_mmu.c" pagemap_scan_test_walk pathhide_match_file 1
+        calls "$d/fs/proc/task_mmu.c" query_matching_vma pathhide_match_file 1
         infn "$d/fs/proc/task_mmu.c" '^static int pagemap_scan_test_walk' 'pathhide_match_file'         "_pathhide: the PAGEMAP_SCAN guard is not inside pagemap_scan_test_walk() -- the ioctl is a second residency window onto the same vma"
         ;;
     esac
@@ -995,11 +1013,29 @@ infn() {
     die "$4"
 }
 
+# calls <file> <function> <symbol> <n>: that body must call symbol exactly n times.
+# infn cannot tell a call from the extern line above it.
+calls() {
+    local got
+    got="$(awk -v fn="$2" -v sym="$3" '
+        /^[A-Za-z]/ && !/;[[:space:]]*$/ && $0 ~ ("(^|[ *(])" fn "[(,]") { on = 1 }
+        /^}/ { on = 0 }
+        on && !/extern/ && !/^[[:space:]]*(\/\*|\*|\/\/)/ { n += gsub("(^|[^A-Za-z0-9_])" sym "[(]", "") }
+        END { print n + 0 }' "$1" 2>/dev/null)" || true
+    [ "$got" = "$4" ] || die "$1: $2() calls $3() ${got:-0} times, expected $4"
+}
+
 verify_ghost() {
     local d="$COMMON_KERNEL_FOLDER" n seg f
     [ -f "$d/fs/proc/ghost.c" ] || die "_ghost: fs/proc/ghost.c missing"
     [ -f "$d/fs/proc/ghost.h" ] || die "_ghost: fs/proc/ghost.h missing"
     objy "$d/fs/proc/Makefile" 'ghost.o' "_ghost"
+    for f in path_lookupat path_parentat filename_create do_renameat2; do
+        calls "$d/fs/namei.c" "$f" ghost_hidden_path 1
+    done
+    calls "$d/fs/namei.c" do_open ghost_hidden_path 2
+    calls "$d/block/ioprio.c" ioprio_set ghost_uid_lookup_as 1
+    calls "$d/block/ioprio.c" ioprio_get ghost_uid_lookup_as 1
 
     infn "$d/fs/namei.c" '^static int do_o_path' 'ghost_hidden_path(&path))'         "_ghost: the O_PATH guard is not inside do_o_path()"
     infn "$d/fs/namei.c" '^static int do_open' 'unlikely(ghost_hidden_path(&nd->path))'         "_ghost: the open(2) guard is not inside do_open(). It is unconditional now: any open of a hidden path that did not just create it answers ENOENT, so plain O_RDONLY and O_CREAT agree with O_PATH instead of handing back an fd -- and, with O_TRUNC, emptying the file."

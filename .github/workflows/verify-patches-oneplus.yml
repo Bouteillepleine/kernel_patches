@@ -252,10 +252,9 @@ jobs:
               gfam ghost_open.patch ghost_open.patch
               gfam ghost_build_integration.patch ghost_build_integration.patch
             else
-              # still fetch their files, the 6.18 step below reads them
+              # The cloak script step below checks _ghost here; fetch the files for the 6.18 step.
               if [ "$kv" = 6.18 ]; then for g in "$KP"/_ghost/*.patch; do gfetch "$(basename "$g")"; done; fi
-              echo "::warning::$name @ ${rev:0:8}: no _ghost variant map for k=$kv - _ghost not checked on this tree"
-              row="$row skip:ghost"
+              row="$row n/a:ghost"
             fi
             # module_overlay: builders apply it only where they embed a payload, which
             # the KMI_GENERATION guard limits to gen6. A reject there is an error; on a
@@ -305,6 +304,55 @@ jobs:
           echo "every _hook/_pathhide patch applies on every tree the fleet builds,"
           echo "and every _ghost family resolves to exactly one variant - the one its kernel version claims,"
           echo "and the module_overlay patch applies on every tree a builder embeds a payload into"
+
+      - name: Run the builders' cloak script on every tree
+        run: |
+          set -uo pipefail
+          . scripts/ci_download.sh
+          R="$PWD"; W="$R/.verify/w"; mkdir -p "$W"
+          sha=$(gh api "repos/$BUILDER/contents/.github/pins.json" --jq .content | base64 -d | jq -r .ksu.sha)
+          git init -q "$W/ksu"
+          { git -C "$W/ksu" fetch -q --depth 1 https://github.com/KernelSU-Next/KernelSU-Next.git "$sha" \
+            && git -C "$W/ksu" checkout -q FETCH_HEAD; } || { echo "::error::cannot fetch KernelSU Next $sha"; exit 1; }
+          NOMOUNT_REF=$(git ls-remote https://github.com/Bouteillepleine/NoMount-Suite.git refs/heads/main | cut -f1)
+          export NOMOUNT_REF
+          git init -q "$W/nm"
+          { git -C "$W/nm" fetch -q --depth 1 https://github.com/Bouteillepleine/NoMount-Suite.git "$NOMOUNT_REF" \
+            && git -C "$W/nm" checkout -q FETCH_HEAD; } || { echo "::error::cannot fetch NoMount-Suite"; exit 1; }
+          { cat common/_ghost/*.patch common/_hook/*.patch common/_pathhide/*.patch "$W"/nm/hookless/patches/*.patch \
+              | sed -n 's#^--- a/##p' | cut -f1 | grep -vE '^kernel/(extras|feature|selinux)'
+            printf '%s\n' arch/arm64/configs/gki_defconfig security/selinux/Makefile; } | sort -u > "$W/files"
+          ok=0; bad=0
+          while read -r name rev; do
+            [ -n "$name" ] || continue
+            t="$W/t"; rm -rf "$t"; mkdir -p "$t"
+            cp -r ".verify/t/$name-${rev:0:8}/." "$t/"
+            err=0
+            while read -r f; do
+              [ -s "$t/$f" ] && continue
+              mkdir -p "$t/$(dirname "$f")"
+              case "$name" in
+                kernel/common) url="https://android.googlesource.com/kernel/common/+/$rev/$f?format=TEXT" ;;
+                *) url="https://raw.githubusercontent.com/OnePlusOSS/$name/$rev/$f" ;;
+              esac
+              code=$(dl "$url" "$W/dl")
+              case "$code" in
+                200) if [ "$name" = kernel/common ]; then base64 -d < "$W/dl" > "$t/$f"; else cp "$W/dl" "$t/$f"; fi ;;
+                404) ;;
+                *) err=1; echo "::error::HTTP $code for $f in $name@${rev:0:8}" ;;
+              esac
+            done < "$W/files"
+            rm -rf "$W/k" "$W/ws"; cp -r "$W/ksu" "$W/k"; mkdir -p "$W/ws"
+            if [ "$err" = 0 ] && COMMON_KERNEL_FOLDER="$t" KSU_FOLDER="$W/k" GITHUB_WORKSPACE="$W/ws" GITHUB_ENV="$W/env" \
+                BOUTEILLE_KERNEL_PATCHES_FOLDER="$R" bash scripts/apply_nomount_stack.sh all > "$W/log" 2>&1; then
+              ok=$((ok+1)); echo "  ok $name@${rev:0:8}"
+            else
+              bad=$((bad+1)); echo "::error::$name@${rev:0:8} failed"
+              if [ "$err" = 0 ]; then tail -n 25 "$W/log"; fi
+            fi
+          done < .verify/pairs.txt
+          echo "cloak script: $ok trees ok, $bad failed"
+          [ "$ok" -gt 0 ] && [ "$bad" -eq 0 ]
 
       - name: 6.18 pre-images and SUSFS collisions
         run: |
