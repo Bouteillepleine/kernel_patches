@@ -297,20 +297,7 @@
  
  	if (flag & (CL_SLAVE | CL_PRIVATE))
  		mnt->mnt_group_id = 0; /* not a peer of original */
-@@ -1499,6 +1726,12 @@ static struct mount *mnt_find_id_at(struct mnt_namespace *ns, u64 mnt_id)
- 			node = node->rb_right;
- 		}
- 	}
-+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-+	if (ret && ret->mnt_id >= DEFAULT_KSU_MNT_ID &&
-+		susfs_is_current_proc_umounted())
-+		return NULL;
-+#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-+
- 	return ret;
- }
- 
-@@ -4137,6 +4370,9 @@ struct mnt_namespace *copy_mnt_ns(u64 flags, struct mnt_namespace *ns,
+@@ -4137,6 +4364,9 @@ struct mnt_namespace *copy_mnt_ns(u64 flags, struct mnt_namespace *ns,
  	copy_flags = CL_COPY_UNBINDABLE | CL_EXPIRE;
  	if (user_ns != ns->user_ns)
  		copy_flags |= CL_SLAVE;
@@ -320,6 +307,19 @@
  	new = copy_tree(old, old->mnt.mnt_root, copy_flags);
  	if (IS_ERR(new)) {
  		emptied_ns = new_ns;
+@@ -5091,6 +5321,12 @@ static struct vfsmount *lookup_mnt_in_ns(u64 id, struct mnt_namespace *ns)
+ 	if (!mnt || mnt->mnt_id_unique != id)
+ 		return NULL;
+ 
++#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
++	if (mnt->mnt_id >= DEFAULT_KSU_MNT_ID &&
++		susfs_is_current_proc_umounted())
++		return NULL;
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
++
+ 	return &mnt->mnt;
+ }
+ 
 @@ -5897,6 +6133,12 @@ static ssize_t do_listmount(struct klistmount *kls, bool reverse)
  			continue;
  		if (!is_path_reachable(r, r->mnt.mnt_root, &orig))
