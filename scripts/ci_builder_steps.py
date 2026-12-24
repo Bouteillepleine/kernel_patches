@@ -148,6 +148,11 @@ def run(item):
 FILES = touched()
 ACTION = {re.sub(r"^[^A-Za-z]+", "", s.get("name", "")): s
           for s in yaml.safe_load(open(B + "/.github/actions/build-kernel/action.yml"))["runs"]["steps"] if "run" in s}
+# the builders' CVE step reads these names only
+left = [f for f in sorted(glob.glob(f"{KP}/common/cve/{KV}/*"))
+        if not re.fullmatch(r"\d{4}-CVE-\d+-\d+(\.v\d+)?\.patch|markers", os.path.basename(f))]
+if left:
+    sys.exit("::error::not read by the CVE step: " + " ".join(os.path.relpath(f, KP) for f in left))
 if os.path.exists(WORK):
     sys.exit(f"{WORK} already exists")
 todo = {k: c for k, c in fleet().items() if re.search(os.environ.get("ONLY", ""), c["model"])}
