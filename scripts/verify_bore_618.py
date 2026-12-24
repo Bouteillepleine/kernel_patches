@@ -35,7 +35,7 @@ SITES = [
     ("kernel/sched/fair.c",      "do_preempt_weight(cfs_rq, pse, se)",       ["check_preempt_wakeup_fair"]),
     ("kernel/sched/fair.c",      "restart_burst_bore(p);",                   ["dequeue_task_fair"]),
     ("kernel/sched/fair.c",      "restart_burst_rescale_deadline_bore(curr);", ["yield_task_fair"]),
-    ("kernel/sched/fair.c",      "reset_task_bore(p);",                      ["switched_to_fair"]),
+    ("kernel/sched/core.c",      "load_weight_of_prio_bore(prio, &lw);",     ["set_load_weight"]),
     ("kernel/sched/fair.c",      "place_entity(cfs_rq, se, flags);",         ["requeue_delayed_entity"]),
     ("kernel/futex/waitwake.c",  "bctx->futex_waiting = true;",              ["futex_do_wait"]),
 ]
