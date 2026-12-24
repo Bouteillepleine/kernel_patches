@@ -49,3 +49,6 @@ inte: missing nodes are a tell, and you also get "send boot status to inte
 failed" in logcat.
 
 Only built for 6.12. Boots fine to system, recovery and fastbootd.
+
+`ref/inte.c` is the live version with detection still on, kept for reference only.
+Nothing builds it. It includes the kernel's own `kernel/module/internal.h`.
