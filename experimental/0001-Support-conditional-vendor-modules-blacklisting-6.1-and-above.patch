@@ -4,9 +4,9 @@ Date: Tue, 7 Jul 2026 12:01:10 +0000
 Subject: [PATCH] Support conditional vendor modules blacklisting
 
 ---
- arch/arm64/Kconfig   |  7 +++++++
- kernel/module/main.c | 48 ++++++++++++++++++++++++++++++++++++++++++++-
- 2 files changed, 54 insertions(+), 1 deletion(-)
+ arch/arm64/Kconfig   | 7 +++++++
+ kernel/module/main.c | 66 ++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 72 insertions(+), 1 deletion(-)
 
 diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
 index de459a7..c081a01 100644
@@ -30,7 +30,7 @@ diff --git a/kernel/module/main.c b/kernel/module/main.c
 index ddd1240..9459619 100644
 --- a/kernel/module/main.c
 +++ b/kernel/module/main.c
-@@ -63,6 +63,37 @@
+@@ -63,6 +63,53 @@
  #undef CREATE_TRACE_POINTS
  #include <trace/hooks/module.h>
  
@@ -40,14 +40,30 @@ index ddd1240..9459619 100644
 +
 +DEFINE_STATIC_KEY_TRUE(vendor_debloat_key);
 +
-+static int __init parse_oplus_boot_mode(char *boot_mode_oplus)
++static char *boot_mode_android __initdata;
++static char *boot_mode_oplus __initdata;
++
++static int __init store_android_boot_mode(char *s)
 +{
-+	const char *mode;
++	boot_mode_android = s;
++	return 1;
++}
++__setup("androidboot.mode=", store_android_boot_mode);
 +
-+	mode = (char *)xbc_find_value("androidboot.mode", NULL);
++static int __init store_oplus_boot_mode(char *s)
++{
++	boot_mode_oplus = s;
++	return 1;
++}
++__setup("oplusboot.mode=", store_oplus_boot_mode);
++
++/* here and not in __setup(): recovery may come without oplusboot.mode */
++static int __init vendor_debloat_check_mode(void)
++{
++	const char *mode = xbc_find_value("androidboot.mode", NULL);
++
 +	if (!mode)
-+		mode = boot_mode_oplus;
-+
++		mode = boot_mode_android ? boot_mode_android : boot_mode_oplus;
 +	if (!mode)
 +		return 0;
 +
@@ -60,15 +76,15 @@ index ddd1240..9459619 100644
 +		static_branch_disable(&vendor_debloat_key);
 +	}
 +
-+	return 1;
++	return 0;
 +}
-+__setup("oplusboot.mode=", parse_oplus_boot_mode);
++early_initcall(vendor_debloat_check_mode);
 +
 +
  /*
   * Mutex protects:
   * 1) List of modules (also safely readable with preempt_disable),
-@@ -2301,13 +2330,14 @@ int __weak module_frob_arch_sections(Elf_Ehdr *hdr,
+@@ -2301,13 +2348,14 @@ int __weak module_frob_arch_sections(Elf_Ehdr *hdr,
  
  /* module_blacklist is a comma-separated list of module names */
  static char *module_blacklist;
@@ -84,7 +100,7 @@ index ddd1240..9459619 100644
  
  	for (p = module_blacklist; *p; p += len) {
  		len = strcspn(p, ",");
-@@ -2316,6 +2347,22 @@ static bool blacklisted(const char *module_name)
+@@ -2316,6 +2364,22 @@ static bool blacklisted(const char *module_name)
  		if (p[len] == ',')
  			len++;
  	}
