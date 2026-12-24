@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Run a builder's own patch steps on every kernel tree of its fleet, no build.
+
+usage: ci_builder_steps.py <builder checkout> <kernel version> [work dir]
+ONLY=<regex> limits it to matching models, JOBS=<n> sets the parallel trees.
+A step that fails, is missing from the builder, or leaves a .rej fails the run.
+"""
+import glob, json, os, re, shutil, subprocess, sys, time
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+
+import yaml
+
+KP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+B, KV = os.path.abspath(sys.argv[1]), sys.argv[2]
+WORK = os.path.abspath(sys.argv[3] if len(sys.argv) > 3 else "steps-work")
+STEPS = ["Clean Up ABI Protected Exports", "Fix OPlus duplicate exports", "Fix OPlus task_struct KABI slots",
+         "Fix OPlus sched_ext leak", "Pin KABI type strings", "Fix MTK firmware dotdot exception",
+         "Apply CVE backports", "Apply Other Patches", "Apply NTSync Patch", "Apply Unicode Fix Patch",
+         "Apply BBRv3", "Add Droidspaces support", "Disable Vendor / Kernel Modules",
+         "Apply CVE-2026-43499 rtmutex fix", "Embed module_overlay payloads", "Apply BORE scheduler",
+         "Add ADIOS I/O Scheduler"]
+EXTRA = ["Makefile", "include/linux/sched.h", "include/linux/mm_types.h", "kernel/sched/sched.h", "kernel/sched/ext.c",
+         "kernel/module.c", "kernel/module/main.c", "drivers/regulator/Makefile", "fs/proc/task_mmu.c", "fs/proc/base.c",
+         "fs/namei.c", "init/Kconfig", "kernel/sched/Makefile", "kernel/fork.c", "kernel/exit.c",
+         "include/net/af_unix.h", "modules.bzl", "build.config.constants", "arch/arm64/configs/gki_defconfig"]
+
+
+def touched():
+    files = set(EXTRA)
+    for p in glob.glob(KP + "/**/*.patch", recursive=True):
+        if "/next/" in p:
+            continue
+        for l in open(p, errors="replace"):
+            m = re.match(r"(?:\+\+\+|---) (?:[ab]/)?(\S+)", l)
+            if m and m[1] != "/dev/null" and ".." not in m[1]:
+                files.add(re.sub(r"^common/", "", m[1]))
+    return files
+
+
+def fleet():
+    out = {}
+    for f in sorted(glob.glob(B + "/configs/**/*.json", recursive=True)):
+        c = json.load(open(f))
+        if c["kernel_version"] != KV:
+            continue
+        t = ET.parse(glob.glob(f"{B}/manifests/**/{c['manifest']}", recursive=True)[0]).getroot()
+        rem = {x.get("name"): x.get("fetch") for x in t.iter("remote")}
+        d = t.find("default")
+        d = d if d is not None else {}
+        for p in t.iter("project"):
+            links = [x.get("dest") or "" for x in p.iter("linkfile")]
+            if re.search(r"(^|/)common$", p.get("path") or p.get("name")) or "kernel_platform/common" in links:
+                url = rem[p.get("remote") or d.get("remote")].rstrip("/") + "/" + p.get("name")
+                rev = p.get("revision") or d.get("revision")
+                # configs that share a tree but take other branches in the steps are run too
+                out.setdefault((url, rev, str(c["hmbird"]), c.get("kabi_pin") or "", c["blacklist_modules"]), c)
+                break
+        else:
+            sys.exit(f"::error::no common kernel in {c['manifest']}")
+    return out
+
+
+def sh(cmd, cwd, **k):
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, stdin=k.pop("stdin", subprocess.DEVNULL), **k)
+
+
+def fetch(url, rev, files, d):
+    os.makedirs(d)
+    sh(["git", "init", "-q"], d)
+    sh(["git", "remote", "add", "origin", url], d)
+    for i in range(4):
+        r = sh(["git", "fetch", "-q", "--depth=1", "--filter=blob:none", "origin", rev], d)
+        if r.returncode == 0:
+            sh(["git", "sparse-checkout", "set", "--no-cone"] + ["/" + f for f in sorted(files)], d)
+            r = sh(["git", "checkout", "-q", "FETCH_HEAD"], d)
+            if r.returncode == 0:
+                shutil.rmtree(d + "/.git")
+                return
+        time.sleep(15 * (i + 1))
+    raise RuntimeError("cannot fetch: " + r.stderr[-300:])
+
+
+def run(item):
+    (url, rev, *_), c = item
+    m = c["model"]
+    w = f"{WORK}/{m}"
+    k = w + "/kernel_platform/common"
+    log, bad = [], []
+    try:
+        fetch(url, rev, FILES, k)
+        kp = w + "/kp"
+        shutil.copytree(KP, kp, ignore=shutil.ignore_patterns(".git", ".verify", "steps-work", "ccache"))
+        os.makedirs(w + "/tmp")
+        if not os.path.exists(k + "/modules.bzl"):
+            open(k + "/modules.bzl", "w").close()
+        sub = re.search(r"^SUBLEVEL *= *(\d+)", open(k + "/Makefile").read(), re.M)[1]
+        rust = str(c["rust_build"]).lower()
+        env = dict(os.environ, GITHUB_WORKSPACE=w, GITHUB_ENV=w + "/genv", GITHUB_OUTPUT=w + "/gout",
+                   GITHUB_STEP_SUMMARY=w + "/gsum", RUNNER_TEMP=w + "/tmp",
+                   KERNEL_PLATFORM_FOLDER=w + "/kernel_platform", COMMON_KERNEL_FOLDER=k, KERNEL_PATCHES_FOLDER=kp,
+                   BOUTEILLE_KERNEL_PATCHES_FOLDER=kp, BOUTEILLE_BBR3_PATCHES_FOLDER=kp + "/common/bbrv3",
+                   ADIOS_PATCHES_FOLDER=kp + "/experimental", KERNEL_VER=KV, TKERNEL_VER=f"{KV}.{sub}",
+                   ANDROID_VER=c["android_version"], OP_MODEL=m, OP_SOC=c["soc"], OP_BRANCH=c["branch"],
+                   OP_OS_VERSION=c["os_version"], OP_HMBIRD=str(c["hmbird"]).lower(), OP_OPT="false", OP_NTSYNC="true",
+                   OP_UNICODE="true", OP_BBR3="true", OP_DS="true", OP_KABI_PIN=c.get("kabi_pin") or "",
+                   OP_BLACKLIST_MODULES=c["blacklist_modules"], OP_RUST_BUILD=rust)
+        for f in ("genv", "gout", "gsum"):
+            open(f"{w}/{f}", "w").close()
+        val = {"inputs.enable_bore": "true", "inputs.bore_default_on": "true", "inputs.enable_adios": "true",
+               "env.KERNEL_VER": KV, "env.OP_RUST_BUILD": rust, "env.OP_MODEL": m}
+        for n in STEPS:
+            s = ACTION.get(n)
+            if not s:
+                bad.append(n + ": not in the builder")
+                continue
+            if n == "Pin KABI type strings" and not env["OP_KABI_PIN"]:
+                continue
+            if n.startswith("Fix MTK") and not (KV == "5.10" and c["soc"].startswith(("dimensity", "helio"))):
+                continue
+            if "rtmutex" in n and KV != "6.12":
+                continue
+            code = re.sub(r"\$\{\{\s*(.*?)\s*\}\}", lambda x: val.get(x[1], ""), s["run"])
+            r = sh(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", code], w, env=env)
+            log.append(f"##### {n} rc={r.returncode}\n{r.stdout}\n{r.stderr}")
+            for l in open(w + "/genv"):
+                if "=" in l:
+                    a, b = l.rstrip("\n").split("=", 1)
+                    env[a] = b
+            rej = glob.glob(k + "/**/*.rej", recursive=True)
+            if r.returncode or rej:
+                bad.append(f"{n}: rc={r.returncode} rejects={[os.path.relpath(x, k) for x in rej]}")
+                for x in rej:
+                    os.remove(x)
+    except Exception as e:
+        bad.append(repr(e)[:400])
+    shutil.rmtree(w, ignore_errors=True)
+    if bad:
+        print(f"::error::{m} ({url.rsplit('/', 1)[-1]}@{rev}): " + "; ".join(bad), flush=True)
+        print("::group::" + m + " log\n" + "\n".join(log)[-20000:] + "\n::endgroup::", flush=True)
+    else:
+        print(f"  ok {m} ({url.rsplit('/', 1)[-1]}@{rev[:40]})", flush=True)
+    return not bad
+
+
+FILES = touched()
+ACTION = {re.sub(r"^[^A-Za-z]+", "", s.get("name", "")): s
+          for s in yaml.safe_load(open(B + "/.github/actions/build-kernel/action.yml"))["runs"]["steps"] if "run" in s}
+if os.path.exists(WORK):
+    sys.exit(f"{WORK} already exists")
+todo = {k: c for k, c in fleet().items() if re.search(os.environ.get("ONLY", ""), c["model"])}
+if not todo:
+    sys.exit(f"::error::the builder has no {KV} config")
+print(f"{KV}: {len(todo)} trees, {len(FILES)} files each", flush=True)
+with ThreadPoolExecutor(int(os.environ.get("JOBS", 4))) as ex:
+    ok = list(ex.map(run, todo.items()))
+print(f"{KV}: {sum(ok)} ok, {ok.count(False)} failed")
+sys.exit(0 if all(ok) else 1)

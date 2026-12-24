@@ -1,0 +1,41 @@
+name: 🧪 run the builders' patch steps on every tree
+
+# CVE, NTSync, KABI, HMBIRD, Droidspaces, BBRv3, vendor modules, BORE and ADIOS:
+# the builder's own steps, on the trees its manifests pin. Nothing is compiled.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - 'common/**'
+      - 'experimental/**'
+      - 'oneplus/**'
+      - 'scripts/**'
+      - '.github/workflows/verify-builder-steps.yml'
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+    inputs:
+      builder:
+        description: 'builder repo to take the steps, configs and manifests from'
+        required: false
+        default: 'Bouteillepleine/OnePlus-KsuNext_NMS'
+
+permissions:
+  contents: read
+
+jobs:
+  steps:
+    name: steps (${{ matrix.kv }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        kv: ['5.10', '5.15', '6.1', '6.6', '6.12', '6.18']
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ inputs.builder || 'Bouteillepleine/OnePlus-KsuNext_NMS' }}
+          path: .builder
+      - run: python3 scripts/ci_builder_steps.py .builder ${{ matrix.kv }} "$RUNNER_TEMP/steps"
