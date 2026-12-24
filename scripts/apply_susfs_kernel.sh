@@ -15,10 +15,10 @@
 # but needs a new file for every sublevel and every manifest family. Those
 # kernel_fix_* variants were superseded by this and have been deleted.
 #
-# security/selinux/selinuxfs.c is dropped outright: the KSU side and NoMount's
-# _hook family already own the hiding there, and letting susfs in as well means
-# two implementations fighting over fake_status. That is asserted below, not
-# assumed.
+# security/selinux/selinuxfs.c: the enable patch removes the manager's own
+# context, access and status handlers and counts on SUSFS's, so they stay in and
+# fix_susfs_selinuxfs.py joins them with NoMount's sel_poison_ctx(). 6.18 still
+# drops the file.
 #
 # A reject the surgery cannot resolve is a HARD FAILURE. Half-applied hiding
 # compiles, boots, and lies about what it hides.
@@ -254,7 +254,7 @@ apply_ports() {
 }
 
 do_prepare() { # do_prepare <patch-to-reconcile>
-    local patch="$1" rejects sublevel
+    local patch="$1" rejects sublevel drop=()
     sublevel="$(grep -m1 '^SUBLEVEL' Makefile | tr -d ' ' || true)"
     note "tree: ${ANDROID_VER:-?}-${KERNEL_VER:-?} ${sublevel:-SUBLEVEL=?}  patch: $(basename "$SRC_PATCH") ($BRANCH)"
 
@@ -268,7 +268,8 @@ do_prepare() { # do_prepare <patch-to-reconcile>
     fi
 
     gate "$patch" $rejects
-    python3 -I "$SURGERY" --drop security/selinux/selinuxfs.c "$patch" . $rejects
+    [ "$KERNEL_VER" != 6.18 ] || drop=(--drop security/selinux/selinuxfs.c)
+    python3 -I "$SURGERY" "${drop[@]}" "$patch" . $rejects
 
     if ! patch -p1 -F0 --forward --dry-run < "$patch" >/dev/null 2>&1; then
         echo "::error::apply_susfs_kernel: the patch still rejects after reconciliation"
@@ -361,10 +362,15 @@ do_verify() {
         note "su log: the file name length comes from strnlen()"
     fi
     ! grep -qsE '= *strncpy\(' "$SL" || die "$SL still takes a length from strncpy()"
+    if [ "$KERNEL_VER" != 6.18 ] && [ -f "$KSU_FOLDER/kernel/feature/sucompat.c" ]; then
+        python3 -I "$HERE/fix_susfs_sulog.py" "$KSU_FOLDER" || die "could not repair the su log"
+    fi
 
     # ---- assertions ---------------------------------------------------------
-    if grep -qE 'ksu_selinux_hide_enabled|fake_status|initialize_fake_status|my_sel_open_handle_status' security/selinux/selinuxfs.c; then
-        die "susfs selinuxfs hunks reached security/selinux/selinuxfs.c, which the KSU side and _hook own"
+    if [ "$KERNEL_VER" = 6.18 ]; then
+        ! grep -qE 'fake_status|susfs_sel_write' security/selinux/selinuxfs.c || die "SUSFS selinuxfs hunks reached 6.18"
+    else
+        python3 -I "$HERE/fix_susfs_selinuxfs.py" . "$KSU_FOLDER" || die "the SELinux hiding is not wired up"
     fi
     # Every guard in the function it belongs to -- the symbol checks below prove a
     # hunk was not DROPPED, and cannot see one that was placed in the wrong body.
