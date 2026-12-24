@@ -410,18 +410,15 @@ bool ghost_hidden_path(const struct path *path)
 	bool hit;
 	u32 uid;
 
-	/* No early return on an empty rule table. The class check below is now
-	 * rule-anchored, so an empty table does mean "nothing to hide" here -- but
-	 * ghost_path_rcu() already costs nothing with nrules == 0, and keeping the
-	 * shape means the uid-table reasoning below stays the only gate that can
-	 * make these guards dead code.
-	 */
 	/* An empty uid table means "no uid source" only when the engine is not
 	 * the source. Keeping the old combined test here would make every guard
 	 * dead code the moment userspace stops pushing a table it no longer
 	 * needs to push.
 	 */
 	if (!nm_uid_blocked && !READ_ONCE(ghost_nuids))
+		return false;
+	/* Without rules nothing can match: skip the d_path(), its cost shows. */
+	if (!READ_ONCE(ghost_nrules))
 		return false;
 	if (!path || !path->dentry || !path->mnt)
 		return false;

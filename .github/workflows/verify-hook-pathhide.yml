@@ -596,6 +596,9 @@ jobs:
           # chown is chmod's sibling in the same family; do_fchownat() is
           # byte-identical on all five, so it needs no variant table.
           patch -p1 -F0 --forward < "$P/_ghost/ghost_chown.patch"
+          patch -p1 -F0 --forward < "$P/_ghost/ghost_chdir.patch"
+          patch -p1 -F0 --forward < "$P/_ghost/ghost_inotify.patch"
+          patch -p1 -F0 --forward < "$P/_ghost/ghost_tmpfile.patch"
           # Pinned as apply_nomount_stack.sh pins it. Both files carry the same hunks,
           # so both apply everywhere and ghost_first_of would refuse; the landing
           # checks below are what prove where the swap went.

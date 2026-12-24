@@ -1,18 +1,30 @@
 --- a/fs/namei.c
 +++ b/fs/namei.c
-@@ -4038,8 +4038,14 @@
+@@ -4038,8 +4038,13 @@
  		goto unlock;
  
  	error = -EEXIST;
 -	if (d_is_positive(dentry))
+-		goto fail;
 +	if (d_is_positive(dentry)) {
 +		extern bool ghost_hidden_path(const struct path *gp);
 +		struct path gpath = { .mnt = path->mnt, .dentry = dentry };
 +
-+		if (ghost_hidden_path(&gpath))
-+			error = err2 ? err2 : -EACCES;
- 		goto fail;
++		if (!ghost_hidden_path(&gpath))
++			goto fail;
 +	}
  
  	/*
  	 * Special case - lookup gave negative, but... we had foo/bar/
+@@ -4051,6 +4056,11 @@
+ 		error = -ENOENT;
+ 		goto fail;
+ 	}
++	/* only a hidden name gets here positive: answer as if it was not there */
++	if (d_is_positive(dentry)) {
++		error = err2 ? err2 : -EACCES;
++		goto fail;
++	}
+ 	if (unlikely(err2)) {
+ 		error = err2;
+ 		goto fail;

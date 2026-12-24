@@ -1051,7 +1051,7 @@ verify_ghost() {
     # ENOENT -- one syscall, no privilege, open after every other guard closed.
     infn "$d/fs/namei.c" '^static int path_parentat' 'unlikely(err == -ENOTDIR)'         "_ghost: the ENOTDIR guard is not inside path_parentat() -- mkdirat/mknodat/symlinkat/unlinkat/renameat reach -ENOTDIR through there and through nothing else this patch set guards"
     local create_needle='error = err2 ? err2 : -EACCES'
-    [ "$KERNEL_VER" != 6.18 ] || create_needle='dentry = ERR_PTR(error ? error : -EACCES)'
+    [ "$KERNEL_VER" != 6.18 ] || create_needle='error ? error : -EACCES)'
     infn "$d/fs/namei.c" '^static struct dentry \*filename_create' "$create_needle"         "_ghost: the create guard is not inside filename_create(), or it went back to masking only on a read-only mount. mkdirat/mknodat/symlinkat/linkat all reach -EEXIST through here before may_create() runs, so a hidden name has to answer what an absent one would: err2 when the mount is read-only, -EACCES otherwise."
     infn "$d/fs/namei.c" '^(static )?int do_linkat' 'ghost_hidden_path(&old_path)'         "_ghost: the link(2) guard is not inside do_linkat()"
     infn "$d/fs/open.c" '^int do_fchownat' 'ghost_hidden_path(&path))'         "_ghost: the chown(2) guard is not inside do_fchownat()"
@@ -1152,6 +1152,12 @@ verify_ghost() {
         infn "$d/fs/statfs.c" '^int vfs_statfs' 'ghost_hidden_path(path))' \
             "_ghost: the statfs(2) guard is not inside vfs_statfs() -- statfs, statfs64 and both fstatfs forms reach the hidden object through this one function and read its real f_type and f_blocks, while stat(2), access(2) and open(2) all answer ENOENT for the same path"
     fi
+    infn "$d/fs/open.c" '^SYSCALL_DEFINE1\(chdir' 'ghost_hidden_path(&path))' \
+        "_ghost: the chdir(2) guard is not inside chdir()"
+    infn "$d/fs/notify/inotify/inotify_user.c" '^static int inotify_find_inode' 'ghost_hidden_path(path))' \
+        "_ghost: the inotify guard is not inside inotify_find_inode()"
+    infn "$d/fs/namei.c" '^static int do_tmpfile' 'ghost_hidden_path(&path))' \
+        "_ghost: the O_TMPFILE guard is not inside do_tmpfile()"
     # The mountinfo family had no assertion at all until 2026-11-18, which is
     # exactly how it went unnoticed that the 6.12-only variant fails hunk 2 on
     # every older tree and apply_optional swallowed it. Name all three handlers:
@@ -1758,6 +1764,9 @@ do_ghost() {
     # chown is chmod's sibling in the mnt_want_write-answers-first family, and
     # do_fchownat() is byte-identical on all five, so it needs no variant table.
     apply_or_die "$GH/ghost_chown.patch"
+    apply_or_die "$GH/ghost_chdir.patch"
+    apply_or_die "$GH/ghost_inotify.patch"
+    apply_or_die "$GH/ghost_tmpfile.patch"
     # The task-visibility guard. get/setpriority(PRIO_USER) and ioprio_get/set
     # (IOPRIO_WHO_USER) look a concealed uid up as one no task runs as, so it
     # misses in find_user() the way an idle uid does: same -ESRCH, same cost.

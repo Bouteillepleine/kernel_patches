@@ -1,6 +1,6 @@
 --- a/fs/namei.c
 +++ b/fs/namei.c
-@@ -4278,8 +4278,24 @@ static struct dentry *filename_create(int dfd, struct filename *name,
+@@ -4278,8 +4278,25 @@ static struct dentry *filename_create(int dfd, struct filename *name,
  	inode_lock_nested(path->dentry->d_inode, I_MUTEX_PARENT);
  	dentry = lookup_one_qstr_excl(&last, path->dentry,
  				      reval_flag | create_flags);
@@ -17,7 +17,8 @@
 +				struct path gpath = { .mnt = path->mnt, .dentry = gd };
 +
 +				if (d_is_positive(gd) && ghost_hidden_path(&gpath))
-+					dentry = ERR_PTR(error ? error : -EACCES);
++					dentry = ERR_PTR(!(create_flags & LOOKUP_CREATE) ? -ENOENT :
++							 error ? error : -EACCES);
 +				dput(gd);
 +			}
 +		}
