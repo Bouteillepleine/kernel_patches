@@ -28,6 +28,7 @@ on:
       - 'scripts/verify_ksu_fork_shapes.py'
       - 'scripts/susfs_enable_rules_c.expected'
       - 'scripts/verify_susfs_enable_patch.py'
+      - 'scripts/fix_susfs_sulog.py'
       - '.github/workflows/verify-susfs-ksu.yml'
   pull_request:
     paths:
@@ -36,6 +37,7 @@ on:
       - 'scripts/verify_ksu_fork_shapes.py'
       - 'scripts/susfs_enable_rules_c.expected'
       - 'scripts/verify_susfs_enable_patch.py'
+      - 'scripts/fix_susfs_sulog.py'
   workflow_dispatch:
     inputs:
       susfs_branch:
@@ -153,3 +155,21 @@ jobs:
           b="$(grep -c 'latest_granting = old_pol->latest_granting + 1' "$f" || true)"
           [ "$b" = 0 ] || { echo "::error::pol->latest_granting is still bumped $b time(s) in rules.c; susfs discards the seqno at the reset_avc_cache() definition, so the bumps desynchronise access.avd.seqno from status.policyload and open an app_zygote seqno split"; exit 1; }
           echo "rules.c reconciled: 1 susfs_set_batch_sid() call, 0 latest_granting bumps"
+
+      - name: The su log fix fits, plain and with the uid 0 check
+        run: |
+          set -euo pipefail
+          c=kernel/feature/sucompat.c
+          for form in plain euid; do
+            t="$RUNNER_TEMP/sulog-$form"
+            mkdir -p "$t/kernel/feature"
+            cp "$RUNNER_TEMP/ksu/$c" "$t/$c"
+            if [ "$form" = euid ]; then
+              sed -i 's/ret = escape_with_root_profile();/ret = current_euid().val ? escape_with_root_profile() : 0;/' "$t/$c"
+              grep -q 'current_euid().val ? escape_with_root_profile() : 0;' "$t/$c" || { echo "::error::no escape call to change"; exit 1; }
+            fi
+            python3 scripts/fix_susfs_sulog.py "$t"
+            awk '/^int ksu_handle_execveat_sucompat\(/ {f=1} f && /capture_sucompat\(/ {c=NR} f && /ret = .*escape_with_root_profile\(\)/ {e=NR} f && /emit_pending\(/ {n++} f && /^}/ {ok = c && c < e && n == 2; exit} END {exit !ok}' "$t/$c" \
+              || { echo "::error::$form: the su log event is not taken before the escape"; exit 1; }
+            echo "$form: ok"
+          done
