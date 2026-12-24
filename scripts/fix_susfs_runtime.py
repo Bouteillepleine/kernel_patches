@@ -6,10 +6,15 @@ Repairs that need the tree as SUSFS left it, for every manager:
 - 6.12+: hidden mounts get unique ids of their own, so mount lists skip nothing
 - 6.12+: the unlock watch uses an event these kernels deliver
 - KernelSU unmounts modules before it marks the process as unmounted
+- common/_susfs/marks.patch: hidden paths, sus_kstat, redirects and sus_map keep
+  working after the kernel freed the inode, and an app sees its own Android/data folder
+- a hidden name is answered with an empty dentry of its own, which never reaches the
+  file system, and open() checks the name after the file system looked it up too
+- folder listings are filtered by name where the inode number says nothing
 - fdinfo: a path that is too long no longer crashes, and no mount id of a hidden mount
 A tree without SUSFS is left alone. A shape it does not know is an error.
 """
-import os, re, sys
+import os, re, subprocess, sys
 
 C = sys.argv[1]
 KSU = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -131,6 +136,130 @@ def sub(b, old, new, what, n=1, rx=False):
     return re.sub(old, new, b, flags=re.S | re.M) if rx else b.replace(old, new)
 
 
+def marks():
+    if "susfs_restore_mark(" in read(C + "/fs/susfs.c"):
+        return
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common", "_susfs", "marks.patch")
+    r = subprocess.run(["patch", "-p1", "-F0", "--forward", "--no-backup-if-mismatch", "-d", C, "-i", os.path.abspath(p)],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode:
+        die("common/_susfs/marks.patch does not fit fs/susfs.c of this SUSFS\n" + r.stdout + r.stderr)
+    print("marks: kept in a table when the inode leaves memory")
+
+
+HIDDEN = "susfs_is_inode_sus_path(dentry->d_inode)"
+
+ABSENT = PATH_ON + """/*
+ * What a lookup gets for a hidden name: a negative dentry of its own. It is not
+ * hashed and the file system never sees it, so it cannot meet a real file and
+ * the real entry keeps its one dentry. may_create() refuses it by its name.
+ */
+static struct dentry *susfs_absent_dentry(struct dentry *dir)
+{
+	struct dentry *dentry = d_alloc(dir, &susfs_fake_qstr_name);
+
+	if (!dentry)
+		return ERR_PTR(-ENOMEM);
+	spin_lock(&dentry->d_lock);
+	dentry->d_flags &= ~(DCACHE_OP_REVALIDATE | DCACHE_OP_WEAK_REVALIDATE | DCACHE_OP_DELETE);
+	spin_unlock(&dentry->d_lock);
+	return dentry;
+}
+""" + PATH_OFF + "\n"
+
+# the error an open() of a hidden name gets, the one of a name that is not there
+OPEN_ERR = "create_error ? create_error : (open_flag & O_CREAT) ? -EACCES : -ENOENT"
+
+
+def namei():
+    p = C + "/fs/namei.c"
+    s = read(p)
+    if "susfs_absent_dentry(" in s or "susfs_fake_qstr_name" not in s:
+        return
+
+    b = body(s, "lookup_dcache", "fs/namei.c")
+    n = sub(b, "\t\tdput(dentry);\n\t\treturn NULL;\n", "\t\tdput(dentry);\n\t\treturn susfs_absent_dentry(dir);\n", "lookup_dcache()")
+    head = s[:s.index(b)]
+    if head.endswith(" */\n"):
+        head = head[:head.rindex("\n/*") + 1]
+    s = head + ABSENT + s[len(head):].replace(b, n)
+
+    fn = "lookup_one_qstr_excl" if "lookup_one_qstr_excl(" in s else "__lookup_hash"
+    b = body(s, fn, "fs/namei.c")
+    n = sub(b, re.escape(PATH_ON) + r"\tbool found_sus_path = false;\n" + re.escape(PATH_OFF), "", fn + "()", rx=True)
+    n = sub(n, PATH_ON + "retry:\n" + PATH_OFF, "", fn + "()")
+    n = sub(n, " && !found_sus_path", "", fn + "()")
+    n = sub(n, r"(susfs_is_inode_sus_path\(dentry->d_inode\)\)\s*\{\n).*?\t\tgoto retry;\n",
+            r"\1\t\tdput(dentry);\n\t\tdentry = susfs_absent_dentry(base);\n", fn + "()", rx=True)
+    s = s.replace(b, n)
+
+    b = body(s, "__lookup_slow", "fs/namei.c")
+    n = sub(b, r"\tbool found_sus_path = false;\n(\tbool is_nd_flags_lookup_last = [^\n]*\n)(?:\tDECLARE_WAIT_QUEUE_HEAD_ONSTACK\(fake_wq\);\n)?",
+            r"\1", "__lookup_slow()", rx=True)
+    n = sub(n, PATH_ON + "retry:\n" + PATH_OFF, "", "__lookup_slow()")
+    n = sub(n, re.escape(PATH_ON) + r"\t+if \(found_sus_path\) \{\n[^#]*?goto retry;\n\t+\}\n" + re.escape(PATH_OFF), "", "__lookup_slow()", rx=True)
+    n = sub(n, " && !found_sus_path", "", "__lookup_slow()")
+    n = sub(n, r"(susfs_is_inode_sus_path\(dentry->d_inode\)\)\s*\{\n).*?\t\tgoto retry;\n",
+            r"\1\t\tdput(dentry);\n\t\treturn susfs_absent_dentry(dir);\n", "__lookup_slow()", rx=True)
+    s = s.replace(b, n)
+
+    b = body(s, "lookup_open", "fs/namei.c")
+    n = sub(b, r"(\tbool found_sus_path = false;\n)\tbool is_nd_state_open_last = [^\n]*\n", r"\1", "lookup_open()", rx=True)
+    n = sub(n, re.escape(PATH_ON) + r"\tif \(is_nd_state_open_last &&.*?" + re.escape(PATH_OFF), "", "lookup_open()", rx=True)
+    n = sub(n, re.escape(PATH_ON) + r"\t+if \(found_sus_path\) \{\n[^#]*?goto skip_orig_flow;\n\t+\}\n" + re.escape(PATH_OFF), "", "lookup_open()", rx=True)
+    n = sub(n, PATH_ON + "skip_orig_flow:\n" + PATH_OFF, "", "lookup_open()")
+    n = sub(n, "\tif (dentry->d_inode) {\n\t\t/* Cached positive dentry: will open in f_op->open */\n\t\treturn dentry;\n",
+            "\tif (dentry->d_inode) {\n" + PATH_ON + "\t\tfound_sus_path = " + HIDDEN + ";\n\t\tif (!found_sus_path)\n" + PATH_OFF +
+            "\t\t/* Cached positive dentry: will open in f_op->open */\n\t\treturn dentry;\n", "lookup_open()")
+    n = sub(n, "\tif (create_error)\n\t\topen_flag &= ~O_CREAT;\n",
+            "\tif (create_error)\n\t\topen_flag &= ~O_CREAT;\n" + PATH_ON + "\tif (found_sus_path) {\n\t\terror = " + OPEN_ERR +
+            ";\n\t\tgoto out_dput;\n\t}\n" + PATH_OFF, "lookup_open()")
+    n = sub(n, "\t\t\tdentry = ERR_PTR(create_error);\n\t\treturn dentry;\n",
+            "\t\t\tdentry = ERR_PTR(create_error);\n" + PATH_ON +
+            "\t\tif (!IS_ERR(dentry) && !(file->f_mode & FMODE_OPENED) &&\n\t\t\tdentry->d_inode && " + HIDDEN +
+            ")\n\t\t{\n\t\t\tdput(dentry);\n\t\t\tdentry = ERR_PTR(" + OPEN_ERR + ");\n\t\t}\n" + PATH_OFF + "\t\treturn dentry;\n", "lookup_open()")
+    n = sub(n, "\t/* Negative dentry, just create the file */\n",
+            PATH_ON + "\tif (dentry->d_inode && " + HIDDEN + ") {\n\t\terror = " + OPEN_ERR + ";\n\t\tgoto out_dput;\n\t}\n" + PATH_OFF +
+            "\n\t/* Negative dentry, just create the file */\n", "lookup_open()")
+    s = s.replace(b, n)
+
+    b = body(s, "may_create", "fs/namei.c")
+    n = sub(b, r"^\treturn (inode_permission\([^;]*\));\n\}\n",
+            PATH_ON + r"\tif (unlikely(child->d_name.name[0] == '/')) {\n\t\tint error = \1;\n\n\t\treturn error ? error : -EACCES;\n\t}\n" + PATH_OFF +
+            r"\treturn \1;\n}\n", "may_create()", rx=True)
+    s = s.replace(b, n)
+    if re.search(r"found_sus_path = true|, &susfs_fake_qstr_name, &", s):
+        die("fs/namei.c still looks up the fake name")
+
+    # 5.10 takes the folder number -1 for "no redirect", an app can pass it with an absolute path
+    n = s.count("old_dfd != -1")
+    if n:
+        if n != 3 or "ND_ROOT_PRESET" in s or "LOOKUP_ROOT" not in s:
+            die("the redirect in fs/namei.c tests the folder number in a new way (%d)" % n)
+        s = s.replace("(likely(!error) && old_dfd != -1)", "(likely(!error) && !(flags & LOOKUP_ROOT))")
+        s = s.replace("old_dfd != -1 &&", "!(flags & LOOKUP_ROOT) &&")
+        print("open_redirect: a folder number of -1 is redirected too")
+    write(p, s)
+    print("hidden names: empty dentry of their own, open() checks after the lookup")
+
+
+def readdir():
+    p = C + "/fs/readdir.c"
+    s = read(p)
+    if "susfs_is_dirent_sus_path(" in s or "susfs_is_inode_sus_path" not in s:
+        return
+    s = sub(s, "extern __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode);\n",
+            "extern bool susfs_is_dirent_sus_path(struct dentry *dir, const char *name, int len, u64 ino);\n", "fs/readdir.c")
+    s = sub(s, "\tstruct super_block *sb;\n", "\tstruct dentry *dir;\n", "fs/readdir.c", 5)
+    s = sub(s, r"\tbuf\.sb = (f\.file|fd_file\(f\))->f_inode->i_sb;\n", r"\tbuf.dir = \1->f_path.dentry;\n", "fs/readdir.c", 5, True)
+    s = sub(s, PATH_ON + "\tstruct inode *inode;\n" + PATH_OFF, "", "fs/readdir.c", 5)
+    s = sub(s, r"\tinode = ilookup\(buf->sb, ino\);\n\tif \(!inode\) \{\n\t\tgoto orig_flow;\n\t\}\n"
+               r"\tif \(susfs_is_inode_sus_path\(inode\)\) \{\n\t\tiput\(inode\);\n\t\treturn (true|0);\n\t\}\n\tiput\(inode\);\norig_flow:\n",
+            r"\tif (susfs_is_dirent_sus_path(buf->dir, name, namlen, ino))\n\t\treturn \1;\n", "fs/readdir.c", 5, True)
+    write(p, s)
+    print("folder listings: filtered by name")
+
+
 def fdinfo():
     p = C + "/fs/proc/fd.c"
     s = read(p)
@@ -163,4 +292,7 @@ mount_ids()
 unlock_watch()
 umount_order()
 if "susfs_is_inode_sus_path" in read(C + "/fs/susfs.c"):
+    marks()
+    namei()
+    readdir()
     fdinfo()

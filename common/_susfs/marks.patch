@@ -1,0 +1,748 @@
+--- a/include/linux/susfs_def.h
++++ b/include/linux/susfs_def.h
+@@ -80,6 +80,7 @@
+ #define AS_FLAGS_SUS_KSTAT 35
+ #define AS_FLAGS_OPEN_REDIRECT 36
+ #define AS_FLAGS_SUS_MAP 39
++#define AS_FLAGS_SUS_PATH_OWNER 40 /* the owner of this sus path still sees it */
+ 
+ #define ND_STATE_LOOKUP_LAST 32
+ #define ND_STATE_OPEN_LAST 64
+@@ -156,17 +157,25 @@
+ 	clear_thread_flag(TIF_PROC_NO_SU);
+ }
+ 
++/* The AS_FLAGS_ bits are gone when the kernel frees an inode. susfs_restore_mark() puts them back. */
++struct inode;
++extern bool susfs_restore_mark(const struct inode *inode, int bit);
++
++#define SUSFS_INODE_HAS_MARK(inode, bit) \
++		(unlikely(test_bit(bit, &(inode)->i_mapping->flags)) || \
++		 susfs_restore_mark(inode, bit))
++
+ #define SUSFS_IS_INODE_SUS_MAP(inode) \
+ 		inode && inode->i_mapping && \
+-		unlikely(test_bit(AS_FLAGS_SUS_MAP, &inode->i_mapping->flags)) && \
+-		susfs_is_current_proc_umounted_app()
++		susfs_is_current_proc_umounted_app() && \
++		SUSFS_INODE_HAS_MARK(inode, AS_FLAGS_SUS_MAP)
+ 
+ #define SUSFS_IS_INODE_OPEN_REDIRECT_WITHOUT_UID_CHECK(inode) \
+ 		inode && inode->i_mapping && \
+-		unlikely(test_bit(AS_FLAGS_OPEN_REDIRECT, &inode->i_mapping->flags))
++		SUSFS_INODE_HAS_MARK(inode, AS_FLAGS_OPEN_REDIRECT)
+ 
+ #define SUSFS_IS_INODE_OPEN_REDIRECT(inode) \
+ 		inode && inode->i_mapping && \
+-		unlikely(test_bit(AS_FLAGS_OPEN_REDIRECT, &inode->i_mapping->flags)) && \
+-		susfs_is_current_proc_umounted_app()
++		susfs_is_current_proc_umounted_app() && \
++		SUSFS_INODE_HAS_MARK(inode, AS_FLAGS_OPEN_REDIRECT)
+ #endif // #ifndef KSU_SUSFS_DEF_H
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -26,6 +26,10 @@
+ #include <linux/rcupdate.h>
+ #include <linux/string.h>
+ #include <linux/hash.h>
++#include <linux/ctype.h>
++#include <linux/hashtable.h>
++#include <linux/magic.h>
++#include <linux/uuid.h>
+ #include <linux/susfs.h>
+ #include "fuse/fuse_i.h"
+ #include "mount.h"
+@@ -45,8 +49,227 @@
+ #else
+ #define SUSFS_LOGI(fmt, ...) 
+ #define SUSFS_LOGE(fmt, ...) 
++#define SUSFS_LOGI_RL(fmt, ...) 
++#define SUSFS_LOGE_RL(fmt, ...) 
+ #endif
+ 
++/*
++ * marks
++ *
++ * The AS_FLAGS_ bits live in inode->i_mapping->flags, so they are gone when the
++ * kernel frees the inode. This table remembers which file was marked and puts
++ * the bits back. It holds no reference: that would keep /data busy at shutdown.
++ */
++struct susfs_mark_id {
++	uuid_t                                  uuid;
++	unsigned long                           ino;
++	dev_t                                   dev;
++	u32                                     gen;
++	bool                                    is_ovl;
++	bool                                    by_name; /* the number alone does not prove it is the same file */
++};
++
++struct susfs_mark {
++	struct hlist_node                       by_ino;
++	struct hlist_node                       by_name;
++	struct hlist_node                       by_path;
++	struct rcu_head                         rcu;
++	struct susfs_mark_id                    id;
++	struct susfs_mark_id                    parent;
++	dev_t                                   sdev;
++	kuid_t                                  owner;
++	int                                     bit;
++	int                                     level; /* one path can mark more than one inode */
++	int                                     namelen;
++	const char                              *name;
++	char                                    path[];
++};
++
++static DEFINE_MUTEX(susfs_mutex_lock_marks);
++static DEFINE_HASHTABLE(SUSFS_MARKS_BY_INO, 10);
++static DEFINE_HASHTABLE(SUSFS_MARKS_BY_NAME, 10);
++static DEFINE_HASHTABLE(SUSFS_MARKS_BY_PATH, 10);
++static DEFINE_STATIC_KEY_FALSE(susfs_has_marks);
++
++static void susfs_get_mark_id(struct inode *inode, struct susfs_mark_id *id) {
++	struct super_block *sb;
++
++	memset(id, 0, sizeof(*id));
++#if IS_BUILTIN(CONFIG_OVERLAY_FS)
++	if (inode->i_sb->s_magic == OVERLAYFS_SUPER_MAGIC) {
++		extern struct inode *ovl_inode_real(struct inode *inode);
++		struct inode *real = ovl_inode_real(inode);
++
++		if (real) {
++			inode = real;
++			id->is_ovl = true;
++		}
++	}
++#endif
++	sb = inode->i_sb;
++	id->ino = inode->i_ino;
++	id->dev = sb->s_dev;
++	if (!sb->s_bdev) {
++		id->by_name = true;
++		return;
++	}
++	id->gen = inode->i_generation;
++	memcpy(&id->uuid, &sb->s_uuid, sizeof(id->uuid));
++}
++
++/* FUSE is /sdcard, where names ignore the case */
++static u32 susfs_name_hash(const char *name, int len) {
++	u32 h = 0;
++
++	while (len--)
++		h = h * 31 + tolower(*name++);
++	return h;
++}
++
++static bool susfs_same_name(struct super_block *sb, const struct susfs_mark *m, const char *name, int len) {
++	if (m->namelen != len)
++		return false;
++	if (sb->s_magic == FUSE_SUPER_MAGIC)
++		return !strncasecmp(m->name, name, len);
++	return !memcmp(m->name, name, len);
++}
++
++static bool susfs_inode_has_name(struct inode *inode, const struct susfs_mark *m) {
++	struct dentry *dentry;
++	bool ret = false;
++
++	spin_lock(&inode->i_lock);
++	/* lookup_fast() holds no reference: once the inode is being freed, i_dentry is i_rcu */
++	if (inode->i_state & (I_FREEING | I_WILL_FREE)) {
++		spin_unlock(&inode->i_lock);
++		return false;
++	}
++	hlist_for_each_entry(dentry, &inode->i_dentry, d_u.d_alias) {
++		spin_lock(&dentry->d_lock);
++		ret = susfs_same_name(inode->i_sb, m, dentry->d_name.name, dentry->d_name.len);
++		spin_unlock(&dentry->d_lock);
++		if (ret)
++			break;
++	}
++	spin_unlock(&inode->i_lock);
++	return ret;
++}
++
++bool susfs_restore_mark(const struct inode *const_inode, int bit) {
++	struct inode *inode = (struct inode *)const_inode;
++	struct susfs_mark_id id;
++	struct susfs_mark *m;
++	bool found = false, has_owner = false;
++
++	if (!static_branch_unlikely(&susfs_has_marks))
++		return false;
++
++	rcu_read_lock();
++	susfs_get_mark_id(inode, &id);
++	hash_for_each_possible_rcu(SUSFS_MARKS_BY_INO, m, by_ino, id.ino) {
++		if (m->bit != bit || memcmp(&m->id, &id, sizeof(id)))
++			continue;
++		if (id.by_name && !susfs_inode_has_name(inode, m))
++			continue;
++		found = true;
++		has_owner = uid_valid(m->owner);
++		break;
++	}
++	rcu_read_unlock();
++	if (!found)
++		return false;
++	if (has_owner)
++		set_bit(AS_FLAGS_SUS_PATH_OWNER, &inode->i_mapping->flags);
++	set_bit(bit, &inode->i_mapping->flags);
++	return true;
++}
++
++/* An app may see its own folder in Android/data, Android/obb and Android/media, as on a stock phone. */
++static bool susfs_is_app_own_folder(struct dentry *dentry) {
++	struct dentry *parent, *grand;
++	bool ret = false;
++
++	if (!d_is_dir(dentry) || d_inode(dentry)->i_uid.val % 100000 < 10000)
++		return false;
++	parent = dget_parent(dentry);
++	grand = dget_parent(parent);
++	spin_lock(&grand->d_lock);
++	ret = !strcasecmp(grand->d_name.name, "Android");
++	spin_unlock(&grand->d_lock);
++	spin_lock(&parent->d_lock);
++	ret = ret && (!strcasecmp(parent->d_name.name, "data") ||
++		      !strcasecmp(parent->d_name.name, "obb") ||
++		      !strcasecmp(parent->d_name.name, "media"));
++	spin_unlock(&parent->d_lock);
++	dput(grand);
++	dput(parent);
++	return ret;
++}
++
++/* Marks the inode of the dentry now and remembers it for later. */
++static int susfs_set_mark(struct dentry *dentry, struct inode *inode, int bit, const char *path, int level) {
++	struct susfs_mark *m, *old = NULL, *tmp;
++	struct dentry *parent;
++	int len = strlen(path);
++	u32 path_hash = full_name_hash(NULL, path, len);
++
++	m = kzalloc(sizeof(*m) + len + 1 + NAME_MAX + 1, GFP_KERNEL);
++	if (!m)
++		return -ENOMEM;
++	memcpy(m->path, path, len);
++	m->bit = bit;
++	m->level = level;
++	m->sdev = inode->i_sb->s_dev;
++	m->owner = INVALID_UID;
++	if (bit == AS_FLAGS_SUS_PATH && susfs_is_app_own_folder(dentry))
++		m->owner = inode->i_uid;
++
++	parent = dget_parent(dentry);
++	rcu_read_lock();
++	susfs_get_mark_id(inode, &m->id);
++	susfs_get_mark_id(d_inode(parent), &m->parent);
++	rcu_read_unlock();
++	dput(parent);
++	spin_lock(&dentry->d_lock);
++	m->namelen = min_t(int, dentry->d_name.len, NAME_MAX);
++	memcpy(m->path + len + 1, dentry->d_name.name, m->namelen);
++	spin_unlock(&dentry->d_lock);
++	m->name = m->path + len + 1;
++
++	mutex_lock(&susfs_mutex_lock_marks);
++	hash_for_each_possible(SUSFS_MARKS_BY_PATH, tmp, by_path, path_hash) {
++		if (tmp->bit == bit && tmp->level == level && !strcmp(tmp->path, path)) {
++			old = tmp;
++			break;
++		}
++	}
++	if (old && !memcmp(&old->id, &m->id, sizeof(m->id)) &&
++	    !memcmp(&old->parent, &m->parent, sizeof(m->parent)) &&
++	    uid_eq(old->owner, m->owner) && old->sdev == m->sdev &&
++	    old->namelen == m->namelen && !memcmp(old->name, m->name, m->namelen)) {
++		kfree(m);
++		m = old;
++	} else {
++		hash_add_rcu(SUSFS_MARKS_BY_INO, &m->by_ino, m->id.ino);
++		hash_add_rcu(SUSFS_MARKS_BY_NAME, &m->by_name, susfs_name_hash(m->name, m->namelen));
++		hash_add(SUSFS_MARKS_BY_PATH, &m->by_path, path_hash);
++		if (old) {
++			hash_del_rcu(&old->by_ino);
++			hash_del_rcu(&old->by_name);
++			hash_del(&old->by_path);
++			kfree_rcu(old, rcu);
++		}
++	}
++	if (uid_valid(m->owner))
++		set_bit(AS_FLAGS_SUS_PATH_OWNER, &inode->i_mapping->flags);
++	mutex_unlock(&susfs_mutex_lock_marks);
++
++	set_bit(bit, &inode->i_mapping->flags);
++	if (!static_key_enabled(&susfs_has_marks))
++		static_branch_enable(&susfs_has_marks);
++	return 0;
++}
++
+ /* selinux hide */
+ static DEFINE_MUTEX(susfs_mutex_lock_sus_type);
+ static DEFINE_HASHTABLE(SUS_TYPE_HLIST, 10);
+@@ -228,13 +451,30 @@
+ DEFINE_STATIC_SRCU(susfs_srcu_sus_path_loop);
+ static DEFINE_MUTEX(susfs_mutex_lock_sus_path);
+ static LIST_HEAD(LH_SUS_PATH_LOOP);
+-const struct qstr susfs_fake_qstr_name = QSTR_INIT("..5.u.S", 7); // used to re-test the dcache lookup, make sure you don't have file named like this!!
++const struct qstr susfs_fake_qstr_name = QSTR_INIT("/", 1); // the name of a hidden entry, no file can have it
++
++static int susfs_mark_sus_path(const char *pathname, struct path *path) {
++	struct inode *inode = d_backing_inode(path->dentry);
++	int err, level = 0;
++
++	if (!inode || !inode->i_mapping) {
++		SUSFS_LOGE("inode || inode->i_mapping is NULL\n");
++		return -ENOENT;
++	}
++	err = susfs_set_mark(path->dentry, inode, AS_FLAGS_SUS_PATH, pathname, level);
++	/* a folder that is a mount point is listed and looked up on the file system below */
++	while (!err && d_is_dir(path->dentry) && path->dentry == path->mnt->mnt_root && follow_up(path)) {
++		inode = d_backing_inode(path->dentry);
++		if (!inode)
++			break;
++		err = susfs_set_mark(path->dentry, inode, AS_FLAGS_SUS_PATH, pathname, ++level);
++	}
++	return err;
++}
+ 
+ void susfs_add_sus_path(void __user **user_info) {
+ 	struct st_susfs_sus_path info = {0};
+ 	struct path path;
+-	struct inode *inode = NULL;
+-	struct fuse_inode *fi = NULL;
+ 
+ 	if (copy_from_user(&info, (struct st_susfs_sus_path __user*)*user_info, sizeof(info))) {
+ 		info.err = -EFAULT;
+@@ -247,33 +487,9 @@
+ 		goto out_copy_to_user;
+ 	}
+ 
+-	inode = d_backing_inode(path.dentry);
+-	if (!inode || !inode->i_mapping) {
+-		SUSFS_LOGE("inode || inode->i_mapping is NULL\n");
+-		info.err = -ENOENT;
+-		goto out_path_put_path;
+-	}
+-
+-	if (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+-		fi = get_fuse_inode(inode);
+-		if (!fi || !fi->inode.i_mapping) {
+-			SUSFS_LOGE("fi || fi->inode.i_mapping is NULL\n");
+-			info.err = -ENOENT;
+-			goto out_path_put_path;
+-		}
+-		set_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags);
+-		set_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);
+-		SUSFS_LOGI("flagged AS_FLAGS_SUS_PATH on pathname: '%s', fi->nodeid: %llu, fi->inode.i_ino: %lu, fi->inode.i_mapping->flags: 0x%lx\n", 
+-					info.target_pathname, fi->nodeid, fi->inode.i_ino, fi->inode.i_mapping->flags);
+-		info.err = 0;
+-		goto out_path_put_path;
+-	}
+-
+-	set_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);
+-	SUSFS_LOGI("flagged AS_FLAGS_SUS_PATH on pathname: '%s', ino: '%lu', inode->i_mapping->flags: 0x%lx\n",
+-				info.target_pathname, inode->i_ino, inode->i_mapping->flags);
+-	info.err = 0;
+-out_path_put_path:
++	info.err = susfs_mark_sus_path(info.target_pathname, &path);
++	if (!info.err)
++		SUSFS_LOGI("flagged AS_FLAGS_SUS_PATH on pathname: '%s'\n", info.target_pathname);
+ 	path_put(&path);
+ out_copy_to_user:
+ 	if (copy_to_user(&((struct st_susfs_sus_path __user*)*user_info)->err, &info.err, sizeof(info.err))) {
+@@ -320,36 +536,12 @@
+ static void susfs_run_sus_path_loop(void) {
+ 	struct st_susfs_sus_path_list *cursor = NULL;
+ 	struct path path;
+-	struct inode *inode;
+-	struct fuse_inode *fi = NULL;
+ 	const struct cred *saved = override_creds(ksu_cred);
+ 	int srcu_idx = srcu_read_lock(&susfs_srcu_sus_path_loop);
+ 
+ 	list_for_each_entry_rcu(cursor, &LH_SUS_PATH_LOOP, list) {
+-		if (!kern_path(cursor->target_pathname, 0, &path))
+-		{
+-			inode = d_backing_inode(path.dentry);
+-			if (!inode || !inode->i_mapping) {
+-				SUSFS_LOGE("inode || inode->i_mapping is NULL\n");
+-				path_put(&path);
+-				continue;
+-			}
+-			if (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+-				fi = get_fuse_inode(inode);
+-				if (!fi || !fi->inode.i_mapping) {
+-					SUSFS_LOGE("fi || fi->inode.i_mapping is NULL\n");
+-					path_put(&path);
+-					continue;
+-				}
+-				set_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags);
+-				set_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);
+-				SUSFS_LOGI("re-flag AS_FLAGS_SUS_PATH on path '%s', fi->inode.i_ino: '%lu', fi->inode.i_mapping->flags: 0x%lx\n",
+-						cursor->target_pathname, fi->inode.i_ino, fi->inode.i_mapping->flags);
+-			} else {
+-				set_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);
+-				SUSFS_LOGI("re-flag AS_FLAGS_SUS_PATH on path '%s', inode->i_ino: '%lu', inode->i_mapping->flags: 0x%lx\n",
+-						cursor->target_pathname, inode->i_ino, inode->i_mapping->flags);
+-			}
++		if (!kern_path(cursor->target_pathname, 0, &path)) {
++			susfs_mark_sus_path(cursor->target_pathname, &path);
+ 			path_put(&path);
+ 		}
+ 	}
+@@ -360,44 +552,95 @@
+ 
+ bool susfs_is_uid_allowed_for_sus_path(uid_t uid);
+ 
+-__attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode)
++static __always_inline bool susfs_is_inode_sus_path_for(struct inode *inode, kuid_t kuid)
+ {
+-	uid_t uid = current_uid().val % 100000;
+-	struct fuse_inode *fi = NULL;
++	uid_t uid = kuid.val % 100000;
+ 
+-	if (uid < 10000) {
++	if (uid < 10000)
+ 		return false;
+-	}
+ 
+-	if (!inode->i_mapping) {
+-		SUSFS_LOGE("inode->i_mapping is NULL\n");
++	if (!inode || !inode->i_mapping)
+ 		return false;
+-	}
+ 
+-	if (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+-		fi = get_fuse_inode(inode);
+-		if (!fi || !fi->inode.i_mapping) {
+-			SUSFS_LOGE("fi || fi->inode.i_mapping is NULL\n");
+-			return false;
+-		}
++	if (likely(!SUSFS_INODE_HAS_MARK(inode, AS_FLAGS_SUS_PATH)))
++		return false;
+ 
+-		if (unlikely(test_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags) &&
+-			likely(!susfs_is_uid_allowed_for_sus_path(uid))))
+-		{
+-			//SUSFS_LOGI("hiding path with ino '%lu'\n", inode->i_ino);
+-			return true;
+-		}
++	if (test_bit(AS_FLAGS_SUS_PATH_OWNER, &inode->i_mapping->flags) &&
++		uid_eq(inode->i_uid, kuid))
+ 		return false;
+-	}
+ 
+-	if (unlikely(test_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags) &&
+-		likely(!susfs_is_uid_allowed_for_sus_path(uid))))
+-	{
+-		//SUSFS_LOGI("hiding path with ino '%lu'\n", inode->i_ino);
+-		return true;
++	return !susfs_is_uid_allowed_for_sus_path(uid);
++}
++
++__attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode)
++{
++	return susfs_is_inode_sus_path_for(inode, current_uid());
++}
++
++/* readdir: is this entry of 'dir' a sus path? */
++bool susfs_is_dirent_sus_path(struct dentry *dir, const char *name, int len, u64 ino)
++{
++	/* overlayfs reads a folder with the credentials of its mounter */
++	kuid_t kuid = current_real_cred()->uid;
++	uid_t uid = kuid.val % 100000;
++	struct super_block *sb = dir->d_sb;
++	struct inode *inode = NULL;
++	struct susfs_mark_id parent;
++	struct susfs_mark *m;
++	bool found = false, same_name = false, is_owner = false;
++
++	if (uid < 10000 || !static_branch_unlikely(&susfs_has_marks))
++		return false;
++
++	rcu_read_lock();
++	if (sb->s_bdev) {
++		hash_for_each_possible_rcu(SUSFS_MARKS_BY_INO, m, by_ino, (unsigned long)ino) {
++			if (m->bit != AS_FLAGS_SUS_PATH || m->id.ino != ino || m->sdev != sb->s_dev)
++				continue;
++			found = true;
++			same_name = susfs_same_name(sb, m, name, len);
++			is_owner = uid_eq(m->owner, kuid);
++			break;
++		}
++	} else {
++		/* d_ino says nothing on FUSE, procfs, sysfs, tmpfs and overlayfs */
++		susfs_get_mark_id(d_inode(dir), &parent);
++		hash_for_each_possible_rcu(SUSFS_MARKS_BY_NAME, m, by_name, susfs_name_hash(name, len)) {
++			if (m->bit != AS_FLAGS_SUS_PATH || m->sdev != sb->s_dev ||
++			    !susfs_same_name(sb, m, name, len) || memcmp(&m->parent, &parent, sizeof(parent)))
++				continue;
++			found = same_name = true;
++			is_owner = uid_eq(m->owner, kuid);
++			break;
++		}
+ 	}
++	rcu_read_unlock();
++	if (!found)
++		return false;
+ 
+-	return false;
++	/* the inode decides if it is in memory */
++	if (sb->s_bdev) {
++		inode = ilookup(sb, ino);
++	} else {
++		struct qstr q = QSTR_INIT(name, len);
++		struct dentry *dentry;
++
++		q.hash = full_name_hash(dir, name, len);
++		if (!(dir->d_flags & DCACHE_OP_HASH) || dir->d_op->d_hash(dir, &q) >= 0) {
++			dentry = d_lookup(dir, &q);
++			if (dentry) {
++				if (d_really_is_positive(dentry))
++					inode = igrab(d_inode(dentry));
++				dput(dentry);
++			}
++		}
++	}
++	if (inode) {
++		found = susfs_is_inode_sus_path_for(inode, kuid);
++		iput(inode);
++		return found;
++	}
++	return same_name && !is_owner && !susfs_is_uid_allowed_for_sus_path(uid);
+ }
+ 
+ /*****************************************/
+@@ -908,7 +1151,9 @@
+ 		if (err)
+ 			goto out_path_put_path;
+ 
+-		set_bit(AS_FLAGS_SUS_KSTAT, &fi->inode.i_mapping->flags);
++		err = susfs_set_mark(path.dentry, inode, AS_FLAGS_SUS_KSTAT, target_pathname, 0);
++		if (err)
++			goto out_path_put_path;
+ 		SUSFS_LOGI("marked AS_FLAGS_SUS_KSTAT on pathname: '%s', is_fuse: %d, fi->inode.i_sb->s_dev: %u, fi->nodeid: %llu, fi->inode.i_ino: %lu, fi->inode.i_mapping->flags: 0x%lx, spoofed_mnt_id: '%d'\n",
+ 					target_pathname, new_entry->is_fuse, fi->inode.i_sb->s_dev, fi->nodeid, fi->inode.i_ino, fi->inode.i_mapping->flags, new_entry->spoofed_mnt_id);
+ 		goto out_path_put_path;
+@@ -929,7 +1174,9 @@
+ 	if (err)
+ 		goto out_path_put_path;
+ 
+-	set_bit(AS_FLAGS_SUS_KSTAT, &inode->i_mapping->flags);
++	err = susfs_set_mark(path.dentry, inode, AS_FLAGS_SUS_KSTAT, target_pathname, 0);
++	if (err)
++		goto out_path_put_path;
+ 	SUSFS_LOGI("marked AS_FLAGS_SUS_KSTAT on pathname: '%s', is_fuse: %d, inode->i_sb->s_dev: %u,  inode->i_ino: %lu, inode->i_mapping->flags: 0x%lx, spoofed_mnt_id: '%d'\n",
+ 				target_pathname, new_entry->is_fuse, inode->i_sb->s_dev, inode->i_ino, inode->i_mapping->flags, new_entry->spoofed_mnt_id);
+ 
+@@ -1117,7 +1364,7 @@
+ 			SUSFS_LOGE("fi || fi->inode.i_mapping is NULL\n");
+ 			return false;
+ 		}
+-		if (test_bit(AS_FLAGS_SUS_KSTAT, &fi->inode.i_mapping->flags)) {
++		if (SUSFS_INODE_HAS_MARK(&fi->inode, AS_FLAGS_SUS_KSTAT)) {
+ 			*out_is_fuse = true;
+ 			return true;
+ 		}
+@@ -1127,7 +1374,7 @@
+ 		SUSFS_LOGE("inode->i_mapping is NULL\n");
+ 		return false;
+ 	}
+-	if (test_bit(AS_FLAGS_SUS_KSTAT, &inode->i_mapping->flags))
++	if (SUSFS_INODE_HAS_MARK(inode, AS_FLAGS_SUS_KSTAT))
+ 		return true;
+ 	return false;
+ }
+@@ -1158,10 +1405,11 @@
+ out_spoof_kstat:
+ 	rcu_read_lock();
+ 	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {
+-		if (entry->target_dev == target_dev &&
++		if (entry->target_ino == target_ino &&
++			entry->target_dev == target_dev &&
+ 			entry->is_fuse == is_fuse)
+ 		{
+-			SUSFS_LOGI("spoofing kstat for vfs_getattr_nosec, target_ino: %lu, target_dev: %u\n",
++			SUSFS_LOGI_RL("spoofing kstat for vfs_getattr_nosec, target_ino: %lu, target_dev: %u\n",
+ 					target_ino, target_dev);
+ 			if (entry->info.flags & KSTAT_SPOOF_INO)
+ 				stat->ino = entry->info.spoofed_ino;
+@@ -1187,9 +1435,6 @@
+ 				stat->blksize = entry->info.spoofed_blksize;
+ 			if (entry->info.flags & KSTAT_SPOOF_BLOCKS)
+ 				stat->blocks = entry->info.spoofed_blocks;
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+-			stat->mnt_id = entry->spoofed_mnt_id;
+-#endif // #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+ 			rcu_read_unlock();
+ 			return;
+ 		}
+@@ -1227,10 +1472,11 @@
+ out_spoof_kstat:
+ 	rcu_read_lock();
+ 	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {
+-		if (entry->target_dev == target_dev &&
++		if (entry->target_ino == target_ino &&
++			entry->target_dev == target_dev &&
+ 			entry->is_fuse == is_fuse)
+ 		{
+-			SUSFS_LOGI("spoofing kstat for show_map_vma, target_ino: %lu, target_dev: %u\n", target_ino, target_dev);
++			SUSFS_LOGI_RL("spoofing kstat for show_map_vma, target_ino: %lu, target_dev: %u\n", target_ino, target_dev);
+ 			*out_dev = entry->info.spoofed_dev;
+ 			*out_ino = entry->info.spoofed_ino;
+ 			rcu_read_unlock();
+@@ -1249,9 +1495,10 @@
+ 
+ 	rcu_read_lock();
+ 	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_inode->i_ino) {
+-		if (entry->target_dev == inode->i_sb->s_dev)
++		if (entry->target_ino == target_inode->i_ino &&
++			entry->target_dev == inode->i_sb->s_dev)
+ 		{
+-			SUSFS_LOGI("spoofing kstat for vfs_statfs, target_ino: %lu, target_dev: %u\n", target_inode->i_ino, target_inode->i_sb->s_dev);
++			SUSFS_LOGI_RL("spoofing kstat for vfs_statfs, target_ino: %lu, target_dev: %u\n", target_inode->i_ino, target_inode->i_sb->s_dev);
+ 			memcpy(buf, &entry->spoofed_kstatfs, sizeof(struct kstatfs));
+ 			rcu_read_unlock();
+ 			return 0;
+@@ -1266,9 +1513,10 @@
+ 
+ 	rcu_read_lock();
+ 	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {
+-		if (entry->target_dev == *out_target_dev)
++		if (entry->target_ino == *out_target_ino &&
++			entry->target_dev == *out_target_dev)
+ 		{
+-			SUSFS_LOGI("spoofing kstat for inotify_fdinfo, target_ino: %lu, target_dev: %u\n", *out_target_ino, *out_target_dev);
++			SUSFS_LOGI_RL("spoofing kstat for inotify_fdinfo, target_ino: %lu, target_dev: %u\n", *out_target_ino, *out_target_dev);
+ 			*out_target_ino = entry->info.spoofed_ino;
+ 			*out_target_dev = entry->info.spoofed_dev;
+ 			rcu_read_unlock();
+@@ -1283,10 +1531,10 @@
+ 
+ 	rcu_read_lock();
+ 	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {
+-		if (entry->target_dev == target_dev)
++		if (entry->target_ino == *out_target_ino &&
++			entry->target_dev == target_dev)
+ 		{
+-			SUSFS_LOGI("spoofing kstat for proc_fd_seq_show, target_ino: %lu, target_dev: %u\n", *out_target_ino, target_dev);
+-			*out_target_mnt_id = entry->spoofed_mnt_id;
++			SUSFS_LOGI_RL("spoofing kstat for proc_fd_seq_show, target_ino: %lu, target_dev: %u\n", *out_target_ino, target_dev);
+ 			*out_target_ino = entry->info.spoofed_ino;
+ 			rcu_read_unlock();
+ 			return;
+@@ -1533,6 +1781,16 @@
+ 		goto out_path_put_target_path;
+ 	}
+ 
++	// we need to mark both target and redirected path inode just for spoofing readlink as well
++	info.err = susfs_set_mark(redirected_path.dentry, redirected_inode, AS_FLAGS_OPEN_REDIRECT, info.redirected_pathname, 0);
++	if (!info.err)
++		info.err = susfs_set_mark(target_path.dentry, target_inode, AS_FLAGS_OPEN_REDIRECT, info.target_pathname, 0);
++	if (info.err) {
++		kfree(new_entry_redirected);
++		kfree(new_entry_target);
++		goto out_path_put_target_path;
++	}
++
+ 	new_entry_target->target_ino = target_inode->i_ino;
+ 	new_entry_target->target_dev = target_inode->i_sb->s_dev;
+ 	new_entry_target->redirected_ino = redirected_inode->i_ino;
+@@ -1586,9 +1844,6 @@
+ 			new_entry_redirected->info.target_pathname, new_entry_redirected->info.redirected_pathname, new_entry_redirected->target_ino, new_entry_redirected->redirected_ino, new_entry_redirected->target_dev, new_entry_redirected->redirected_dev, new_entry_redirected->info.uid_scheme, new_entry_redirected->reversed_lookup_only, new_entry_redirected->spoofed_mnt_id);
+ 		hash_add_rcu(OPEN_REDIRECT_HLIST, &new_entry_target->node, new_entry_target->target_ino);
+ 		hash_add_rcu(OPEN_REDIRECT_HLIST, &new_entry_redirected->node, new_entry_redirected->target_ino);
+-		// we need to mark both target and redirected path inode just for spoofing readlink as well
+-		set_bit(AS_FLAGS_OPEN_REDIRECT, &redirected_inode->i_mapping->flags);
+-		set_bit(AS_FLAGS_OPEN_REDIRECT, &target_inode->i_mapping->flags);
+ 		mutex_unlock(&susfs_mutex_lock_open_redirect);
+ 		synchronize_srcu(&susfs_srcu_open_redirect);
+ 		if (is_second_dup_found)
+@@ -1604,9 +1859,6 @@
+ 			new_entry_redirected->info.target_pathname, new_entry_redirected->info.redirected_pathname, new_entry_redirected->target_ino, new_entry_redirected->redirected_ino, new_entry_redirected->target_dev, new_entry_redirected->redirected_dev, new_entry_redirected->info.uid_scheme, new_entry_redirected->reversed_lookup_only, new_entry_redirected->spoofed_mnt_id);
+ 	hash_add_rcu(OPEN_REDIRECT_HLIST, &new_entry_target->node, new_entry_target->target_ino);
+ 	hash_add_rcu(OPEN_REDIRECT_HLIST, &new_entry_redirected->node, new_entry_redirected->target_ino);
+-	// we need to mark both target and redirected path inode just for spoofing readlink as well
+-	set_bit(AS_FLAGS_OPEN_REDIRECT, &redirected_inode->i_mapping->flags);
+-	set_bit(AS_FLAGS_OPEN_REDIRECT, &target_inode->i_mapping->flags);
+ 	mutex_unlock(&susfs_mutex_lock_open_redirect);
+ 	info.err = 0;
+ 
+@@ -1628,6 +1880,7 @@
+ 
+ 	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
+ 		if (!entry->reversed_lookup_only &&
++			entry->target_ino == inode->i_ino &&
+ 			entry->target_dev == inode->i_sb->s_dev)
+ 		{
+ 			switch(entry->info.uid_scheme) {
+@@ -1654,7 +1907,7 @@
+ 				default:
+ 					goto out_srcu_read_unlock;
+ 			}
+-			SUSFS_LOGI("redirect path '%s' to '%s', uid_scheme: %d\n",
++			SUSFS_LOGI_RL("redirect path '%s' to '%s', uid_scheme: %d\n",
+ 					entry->info.target_pathname, entry->info.redirected_pathname, entry->info.uid_scheme);
+ 			new_filename = getname_kernel(entry->info.redirected_pathname);
+ 			srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
+@@ -1672,9 +1925,10 @@
+ 
+ 	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
+ 		if (entry->reversed_lookup_only &&
++			entry->target_ino == inode->i_ino &&
+ 			entry->target_dev == inode->i_sb->s_dev)
+ 		{
+-			SUSFS_LOGI("spoof path '%s' to '%s'\n",
++			SUSFS_LOGI_RL("spoof path '%s' to '%s'\n",
+ 					entry->info.target_pathname, entry->info.redirected_pathname);
+ 			if (strlen(entry->info.redirected_pathname) >= buflen) {
+ 				SUSFS_LOGE("buflen not big enough\n");
+@@ -1700,16 +1954,13 @@
+ 
+ 	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
+ 		if (entry->reversed_lookup_only &&
++			entry->target_ino == inode->i_ino &&
+ 			entry->target_dev == inode->i_sb->s_dev)
+ 		{
+-			SUSFS_LOGI("spoof path '%s' to '%s'\n",
++			SUSFS_LOGI_RL("spoof path '%s' to '%s'\n",
+ 					entry->info.target_pathname, entry->info.redirected_pathname);
+-			if (strlen(entry->info.redirected_pathname) >= buflen) {
+-				SUSFS_LOGE("buflen not big enough\n");
+-				srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
+-				return -ENAMETOOLONG;
+-			}
+-			strscpy(tmp_buf, entry->info.redirected_pathname, SUSFS_MAX_LEN_PATHNAME - 1);
++			/* a short buffer gets a cut path, as on stock */
++			strscpy(tmp_buf, entry->info.redirected_pathname, min(buflen, SUSFS_MAX_LEN_PATHNAME - 1) + 1);
+ 			srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
+ 			return 0;
+ 		}
+@@ -1729,9 +1980,10 @@
+ 
+ 	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
+ 		if (entry->reversed_lookup_only &&
++			entry->target_ino == inode->i_ino &&
+ 			entry->target_dev == inode->i_sb->s_dev)
+ 		{
+-			SUSFS_LOGI("spoof maps ino/dev/name for redirected path: '%s'\n",
++			SUSFS_LOGI_RL("spoof maps ino/dev/name for redirected path: '%s'\n",
+ 					entry->info.target_pathname);
+ 			*out_ino = entry->redirected_ino;
+ 			*out_dev = entry->redirected_dev;
+@@ -1767,9 +2019,13 @@
+ 		info.err = -ENOENT;
+ 		goto out_path_put_path;
+ 	}
+-	set_bit(AS_FLAGS_SUS_MAP, &inode->i_mapping->flags);
++	info.err = susfs_set_mark(path.dentry, inode, AS_FLAGS_SUS_MAP, info.target_pathname, 0);
++	/* a mapping of an overlay file shows the inode of the layer it comes from */
++	if (!info.err && S_ISREG(inode->i_mode) && d_real_inode(path.dentry) != inode)
++		info.err = susfs_set_mark(path.dentry, d_real_inode(path.dentry), AS_FLAGS_SUS_MAP, info.target_pathname, 1);
++	if (info.err)
++		goto out_path_put_path;
+ 	SUSFS_LOGI("pathname: '%s', is flagged as AS_FLAGS_SUS_MAP\n", info.target_pathname);
+-	info.err = 0;
+ out_path_put_path:
+ 	path_put(&path);
+ out_copy_to_user:
