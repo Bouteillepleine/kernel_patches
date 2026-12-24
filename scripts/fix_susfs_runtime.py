@@ -13,6 +13,7 @@ Repairs that need the tree as SUSFS left it, for every manager:
 - folder listings are filtered by name where the inode number says nothing
 - fdinfo: a path that is too long no longer crashes, and no mount id of a hidden mount
 - sus_kstat shows the mount id the reader has, mountinfo no id of a hidden mount
+- pagemap: a sus_map mapping looks like a hole
 A tree without SUSFS is left alone. A shape it does not know is an error.
 """
 import os, re, subprocess, sys
@@ -340,6 +341,43 @@ def mountinfo():
         print("statmount: no ids of hidden mounts")
 
 
+def pagemap():
+    p = C + "/fs/proc/task_mmu.c"
+    s = read(p)
+    if "SUSFS_IS_INODE_SUS_MAP" not in s:
+        return
+    b = body(s, "pagemap_pmd_range", "fs/proc/task_mmu.c")
+    if "SUSFS_IS_INODE_SUS_MAP" not in b:
+        skip = ("#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\tif (%s->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(%s->vm_file)))\n"
+                "\t\treturn %s;\n#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n")
+        hole = skip % ("vma", "vma", "pagemap_pte_hole(addr, end, -1, walk)")
+        a = "\tif (vma->vm_file && pathhide_match_file(vma->vm_file))\n"
+        if a in b:
+            n = sub(b, a, hole + a, "pagemap_pmd_range()")
+        else:
+            a = "#ifdef CONFIG_TRANSPARENT_HUGEPAGE\n"
+            i = b.find(a)
+            if i < 0 or "pmd_trans_huge_lock" not in b[i:i + 120]:
+                die("pagemap_pmd_range() has a new shape")
+            n = b[:i] + hole + b[i:]
+        s = s.replace(b, n)
+        b = body(s, "pagemap_read", "fs/proc/task_mmu.c")
+        on, off = "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n", "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+        n = sub(b, re.escape(on) + r"[^#]*" + re.escape(off), "", "pagemap_read()", 3, True)
+        if "bypass_orig_flow" in n:
+            die("pagemap_read() has a new shape")
+        s = s.replace(b, n)
+        if "static int pagemap_scan_test_walk(" in s:
+            b = body(s, "pagemap_scan_test_walk", "fs/proc/task_mmu.c")
+            i = b.find("\n\n") + 2
+            if "\tstruct vm_area_struct *vma = walk->vma;\n" not in b[:i]:
+                die("pagemap_scan_test_walk() has a new shape")
+            s = s.replace(b, b[:i] + skip % ("vma", "vma", "1") + "\n" + b[i:])
+        write(p, s)
+        print("pagemap: a sus_map mapping looks like a hole")
+
+
+
 show_guards()
 mount_ids()
 unlock_watch()
@@ -351,3 +389,4 @@ if "susfs_is_inode_sus_path" in read(C + "/fs/susfs.c"):
     fdinfo()
     kstat_mnt_id()
     mountinfo()
+    pagemap()
