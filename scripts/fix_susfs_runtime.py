@@ -6,6 +6,7 @@ Repairs that need the tree as SUSFS left it, for every manager:
 - 6.12+: hidden mounts get unique ids of their own, so mount lists skip nothing
 - 6.12+: the unlock watch uses an event these kernels deliver
 - KernelSU unmounts modules before it marks the process as unmounted
+- fdinfo: a path that is too long no longer crashes, and no mount id of a hidden mount
 A tree without SUSFS is left alone. A shape it does not know is an error.
 """
 import os, re, sys
@@ -113,7 +114,53 @@ def umount_order():
         die("no known place marks the process as unmounted")
 
 
+PATH_ON, PATH_OFF = "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n", "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
+
+
+def body(s, name, where):
+    m = re.search(r"^(?:static |struct |int )[^\n;{}]*\b" + name + r"\((?:[^;{}]*)\)\n\{.*?^\}\n", s, re.S | re.M)
+    if not m:
+        die("%s() is not in %s" % (name, where))
+    return m[0]
+
+
+def sub(b, old, new, what, n=1, rx=False):
+    c = len(re.findall(old, b, re.S | re.M)) if rx else b.count(old)
+    if c != n:
+        die("%s has a new shape (%d of %d)" % (what, c, n))
+    return re.sub(old, new, b, flags=re.S | re.M) if rx else b.replace(old, new)
+
+
+def fdinfo():
+    p = C + "/fs/proc/fd.c"
+    s = read(p)
+    if "\t\t\tif (!dpath) {\n" in s:
+        b = body(s, "seq_show", "fs/proc/fd.c")
+        n = sub(b, "if (!dpath) {", "if (IS_ERR_OR_NULL(dpath)) {", "seq_show()")
+        n = sub(n, "\t\t\tint mnt_id = real_mount(file->f_path.mnt)->mnt_id;\n",
+                "\t\t\tint mnt_id = susfs_get_non_sus_mnt_id_from_mnt(real_mount(file->f_path.mnt));\n", "seq_show()")
+        m = re.search(r"\t\t\tseq_printf\(m, (\"[^;]*?),\n\t+\(long long\)file->f_pos, f_flags,\n\t+susfs_get_non_sus_mnt_id_from_mnt\(mnt\),\n[^;]*;\n", n)
+        if not m:
+            die("seq_show() has a new shape")
+        n = sub(n, "out_kfree:\n\t\t\tkfree(pathname);\n\t\t\tgoto orig_flow;\n",
+                "out_kfree:\n\t\t\tkfree(pathname);\n" + m[0].replace("d_backing_inode(path.dentry)", "file_inode(file)") +
+                "\t\t\tgoto bypass_orig_flow;\n", "seq_show()")
+        write(p, s.replace(b, n))
+        print("fdinfo: long paths and mount ids")
+    elif "susfs_get_non_sus_mnt_id_from_mnt" in s and "IS_ERR_OR_NULL(dpath)" not in s:
+        die("seq_show() in fs/proc/fd.c has a new shape")
+    p = C + "/fs/notify/fdinfo.c"
+    s = read(p)
+    if "if (!dpath) {" in s:
+        write(p, sub(s, "if (!dpath) {", "if (IS_ERR_OR_NULL(dpath)) {", "inotify_fdinfo()"))
+    left = [f for d, _, fs in os.walk(C + "/fs") for f in fs if f.endswith(".c") and re.search(r"if \(!dpath\)", read(os.path.join(d, f)))]
+    if left:
+        die("d_path() result is not tested for an error in " + " ".join(left))
+
+
 show_guards()
 mount_ids()
 unlock_watch()
 umount_order()
+if "susfs_is_inode_sus_path" in read(C + "/fs/susfs.c"):
+    fdinfo()
