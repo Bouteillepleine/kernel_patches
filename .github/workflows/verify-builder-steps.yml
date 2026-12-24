@@ -38,4 +38,5 @@ jobs:
         with:
           repository: ${{ inputs.builder || 'Bouteillepleine/OnePlus-KsuNext_NMS' }}
           path: .builder
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq dos2unix
       - run: python3 scripts/ci_builder_steps.py .builder ${{ matrix.kv }} "$RUNNER_TEMP/steps"
