@@ -1,4 +1,4 @@
-Subject: [PATCH] 6.1 MediaTek: .172 module compat for Nord CE5 A17 IN
+Subject: [PATCH] 6.1 MediaTek: .172 module compat
 
 Nord CE5 A17 IN ships 6.1.172 modules. On the 6.1.157 CE5 tree they
 miss __tty_port_tty_hangup (cdc-acm, rfcomm, usbserial), finish_rcuwait
@@ -6,13 +6,25 @@ miss __tty_port_tty_hangup (cdc-acm, rfcomm, usbserial), finish_rcuwait
 restore_curr_resched hooks (oplus_locking_strategy). Add the .172
 __tty_port_tty_hangup, list the symbols, and export the two lazy hooks
 with no caller so the module loads with its lazy preemption idle.
+Pad Go 2 and Realme 16 Pro on 6.1.172 also load
+oplus_wq_dynamic_priority from vendor_boot. Export the three
+workqueue_attrs functions it needs, as .172 does.
 Apply after oplus_lock_hooks_a17.
 ---
 diff --git a/android/abi_gki_aarch64_oplus b/android/abi_gki_aarch64_oplus
-index 315320c..be36102 100755
+index 315320c..f8908b4 100755
 --- a/android/abi_gki_aarch64_oplus
 +++ b/android/abi_gki_aarch64_oplus
-@@ -29,6 +29,7 @@
+@@ -1,6 +1,8 @@
+ [abi_symbol_list]
+   android_vh_pcpu_rwsem_handler
+   address_space_init_once
++  alloc_workqueue_attrs
++  apply_workqueue_attrs
+   bio_add_page
+   bio_associate_blkg
+   bio_put
+@@ -29,10 +31,12 @@
    down_read_trylock
    drm_crtc_vblank_waitqueue
    filp_close
@@ -20,7 +32,12 @@ index 315320c..be36102 100755
    folio_add_lru
    folio_mapping
    folio_referenced
-@@ -185,6 +186,8 @@
+   for_each_kernel_tracepoint
++  free_workqueue_attrs
+   freq_qos_add_notifier
+   freq_qos_remove_notifier
+   get_wchan
+@@ -185,6 +189,8 @@
    __traceiter_android_vh_binder_wait_for_work
    __traceiter_android_vh_binder_detect_low_async_space
    __traceiter_android_vh_cgroup_set_task
@@ -29,7 +46,7 @@ index 315320c..be36102 100755
    __traceiter_android_vh_rwsem_wakeup_patch
    __traceiter_android_vh_sched_move_task
    __traceiter_android_vh_reweight_entity
-@@ -295,6 +298,8 @@
+@@ -295,6 +301,8 @@
    __tracepoint_android_vh_lock_task_exit
    __tracepoint_android_vh_lock_task_fork
    __tracepoint_android_vh_mutex_wakeup_patch
@@ -38,7 +55,7 @@ index 315320c..be36102 100755
    __tracepoint_android_vh_rwsem_wakeup_patch
    __tracepoint_android_vh_sched_move_task
    __tracepoint_android_vh_reweight_entity
-@@ -390,6 +395,7 @@
+@@ -390,6 +398,7 @@
    __tracepoint_android_vh_copy_process
    __trace_puts
    try_to_free_mem_cgroup_pages
@@ -128,3 +145,31 @@ index 4c13c23..2161ab4 100755
  DECLARE_HOOK(android_vh_clear_curr_lazy,
  	TP_PROTO(struct task_struct *tsk),
  	TP_ARGS(tsk));
+diff --git a/kernel/workqueue.c b/kernel/workqueue.c
+index 98b0e82..6604299 100644
+--- a/kernel/workqueue.c
++++ b/kernel/workqueue.c
+@@ -3456,6 +3456,7 @@ void free_workqueue_attrs(struct workqueue_attrs *attrs)
+ 		kfree(attrs);
+ 	}
+ }
++EXPORT_SYMBOL_GPL(free_workqueue_attrs);
+ 
+ /**
+  * alloc_workqueue_attrs - allocate a workqueue_attrs
+@@ -3481,6 +3482,7 @@ fail:
+ 	free_workqueue_attrs(attrs);
+ 	return NULL;
+ }
++EXPORT_SYMBOL_GPL(alloc_workqueue_attrs);
+ 
+ static void copy_workqueue_attrs(struct workqueue_attrs *to,
+ 				 const struct workqueue_attrs *from)
+@@ -4203,6 +4205,7 @@ int apply_workqueue_attrs(struct workqueue_struct *wq,
+ 
+ 	return ret;
+ }
++EXPORT_SYMBOL_GPL(apply_workqueue_attrs);
+ 
+ /**
+  * wq_update_unbound_numa - update NUMA affinity of a wq for CPU hot[un]plug
