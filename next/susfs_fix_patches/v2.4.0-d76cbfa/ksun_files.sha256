@@ -41,11 +41,13 @@
 # setuid_hook.c + app_profile.c (new, fix_app_profile.c.patch) re-captured for KSU
 # 27f6c02a92446178d48e685abb76899e4be0562d (tiann #4099 renamed the tracepoint-flag calls);
 # no builder stack touches either file, so pristine = checked.
+# selinux_hide.c re-captured from run 52062468884 (KSU 020e3080723f0bbff49f823f577608240a615888, tiann #4128;
+# fix_selinux_hide.c.patch refreshed for it).
 # Refresh from the block the builder prints on mismatch -- never from upstream.
 5b831712da5fa5a5006746e61b5f9cf3d4a931664478bf97bb8033d21c3ae44f  kernel/Kbuild
 1f3c62bb57feb89067992022e0783a4fb4e050af1e6a4dfa1996118fa1a340a8  kernel/core/init.c
 84d6add16c11d4906a51a92c95055a65f2cc801f99ed1b0a9c2667b61f25b439  kernel/feature/kernel_umount.c
-80cc400041b58f6aa70942b9be552e96545a0af152e09128f9c084daa35c84f1  kernel/feature/selinux_hide.c
+638f7cc1e1a437d05dece7288714a202990abba88406d83cf5da303b5c1734d8  kernel/feature/selinux_hide.c
 64e62654643e3d3e73e0fcb1849aa3f2bf33728624347293491ec4b16e9fbab4  kernel/feature/sucompat.c
 4d711ab18d78b9aa6355806e9161493e21baa8fd91caf9daf4adf59fd6d35696  kernel/hook/setuid_hook.c
 196b9819f169197a6a540f7f31fd6b16b2137d84dfc49aa0550a921f6366de71  kernel/policy/allowlist.c
