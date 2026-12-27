@@ -92,7 +92,7 @@ else:
                         + " < ".join(seq) + f" (offsets {pos})")
 
 # ---- requeue_delayed_entity(): a requeued sleeper is placed again
-m = re.search(r"(?ms)^requeue_delayed_entity\(.*?^\}|^static void requeue_delayed_entity\(.*?^\}", code_only(fair))
+m = re.search(r"(?ms)^(?:static void )?requeue_delayed_entity\([^;{}]*\)\s*\{.*?^\}", code_only(fair))
 if not m or "place_entity(cfs_rq, se, flags);" not in m.group(0):
     problems.append("kernel/sched/fair.c: requeue_delayed_entity() does not call place_entity()")
 
