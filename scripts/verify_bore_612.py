@@ -31,12 +31,19 @@ SITES = [
     ("kernel/sched/fair.c",      "u64 slice = sysctl_sched_base_slice;",     ["set_protect_slice"]),
     ("kernel/sched/fair.c",      "bore_credit_ns(task_of(se))",              ["place_entity"]),
     ("kernel/sched/fair.c",      "do_preempt_weight(cfs_rq, pse, se)",       ["check_preempt_wakeup_fair"]),
+    ("kernel/sched/fair.c",      "if (bore_sleep_is_voluntary(p))",          ["dequeue_task_fair"]),
     ("kernel/sched/fair.c",      "restart_burst_bore(p);",                   ["dequeue_task_fair"]),
     ("kernel/sched/fair.c",      "restart_burst_rescale_deadline_bore(curr);", ["yield_task_fair"]),
     ("kernel/sched/core.c",      "load_weight_of_prio_bore(prio, &lw);",     ["set_load_weight"]),
     ("kernel/sched/core.c",      "load_weight_of_prio_bore(bore_prio(p, prio - MAX_RT_PRIO), &lw);", ["rt_mutex_setprio"]),
     ("kernel/futex/waitwake.c",  "bctx->futex_waiting = true;",              ["futex_wait_queue"]),
 ]
+
+CODE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.S)
+
+def code_only(text):
+    """Blank comments and literals, keep the line numbers."""
+    return CODE.sub(lambda m: " " + "\n" * m.group(0).count("\n"), text)
 
 def enclosing(lines, idx):
     depth = 0
@@ -55,7 +62,7 @@ for rel, needle, allowed in SITES:
     fp = root / rel
     if not fp.is_file():
         problems.append(f"{rel}: missing"); continue
-    lines = fp.read_text(encoding="utf-8", errors="replace").split("\n")
+    lines = code_only(fp.read_text(encoding="utf-8", errors="replace")).split("\n")
     hits = [i for i, l in enumerate(lines) if needle in l]
     if not hits:
         # set_protect_slice only exists on the run-to-parity trees
@@ -66,16 +73,13 @@ for rel, needle, allowed in SITES:
             if m and "reweight_task" not in m.group(0):
                 print(f"  skip  {rel}: no reweight in rt_mutex_setprio in this tree"); continue
         problems.append(f"{rel}: hook not found: {needle!r}"); continue
-    ok = False
-    for i in hits:
-        enc = enclosing(lines, i) or ""
-        if any(a + "(" in enc or enc.strip().startswith(a) for a in allowed):
-            ok = True; break
-    if ok:
-        checked += 1
-    else:
+    stray = [enc for i in hits for enc in [enclosing(lines, i) or ""]
+             if not any(a + "(" in enc or enc.strip().startswith(a) for a in allowed)]
+    if stray:
         problems.append(f"{rel}: {needle!r} is not inside {'/'.join(allowed)}() "
-                        f"- found in {(enclosing(lines, hits[0]) or '<file scope>').strip()[:60]!r}")
+                        f"- found in {(stray[0] or '<file scope>').strip()[:60]!r}")
+    else:
+        checked += 1
 
 # ---- dead-branch identifiers (CONFIG_SCHED_BORE taken as defined)
 FDECL = re.compile(r"^(?:static\s+|extern\s+)?(?:__read_mostly\s+)?(?:const\s+)?"
