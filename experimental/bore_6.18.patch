@@ -3,7 +3,7 @@ new file mode 100644
 index 000000000..d25eacda2
 --- /dev/null
 +++ b/include/linux/sched/bore.h
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,101 @@
 +#ifndef _KERNEL_SCHED_BORE_H
 +#define _KERNEL_SCHED_BORE_H
 +
@@ -84,6 +84,7 @@ index 000000000..d25eacda2
 +extern u8   effective_prio_bore(struct task_struct *p);
 +extern void load_weight_of_prio_bore(int prio, struct load_weight *lw);
 +extern void update_curr_bore(struct task_struct *p, u64 delta_exec);
++extern bool bore_sleep_is_voluntary(struct task_struct *p);
 +extern void restart_burst_bore(struct task_struct *p);
 +extern void restart_burst_rescale_deadline_bore(struct task_struct *p);
 +extern void task_fork_bore(struct task_struct *p, struct task_struct *parent,
@@ -281,7 +282,7 @@ new file mode 100644
 index 000000000..86c35aa46
 --- /dev/null
 +++ b/kernel/sched/bore.c
-@@ -0,0 +1,630 @@
+@@ -0,0 +1,640 @@
 +/*
 + *  Burst-Oriented Response Enhancer (BORE) CPU Scheduler
 + *  Copyright (C) 2021-2025 Masahito Suzuki <firelzrd@gmail.com>
@@ -289,6 +290,7 @@ index 000000000..86c35aa46
 +#include <linux/cpuset.h>
 +#include <linux/slab.h>
 +#include <linux/sched/task.h>
++#include <linux/cgroup.h>
 +#include <linux/sched/bore.h>
 +#include "sched.h"
 +
@@ -485,6 +487,15 @@ index 000000000..86c35aa46
 +	ctx->curr_penalty = 0;
 +	ctx->burst_time = 0;
 +	update_penalty(p);
++}
++
++/* a stopped, traced or frozen task did not choose to sleep */
++bool bore_sleep_is_voluntary(struct task_struct *p) {
++	const unsigned int forced = TASK_UNINTERRUPTIBLE | TASK_RTLOCK_WAIT |
++		__TASK_STOPPED | __TASK_TRACED | TASK_FROZEN;
++
++	return p->in_iowait ||
++		!((READ_ONCE(p->__state) & forced) || cgroup_task_frozen(p));
 +}
 +
 +void restart_burst_rescale_deadline_bore(struct task_struct *p) {
@@ -1395,7 +1406,7 @@ index 3e5e99432..e3650a47c 100644
  			break;
  		}
  		cfs_rq = cfs_rq_of(se);
-@@ -7464,6 +7580,21 @@ static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+@@ -7464,6 +7580,19 @@ static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
  		util_est_dequeue(&rq->cfs, p);
  
  	util_est_update(&rq->cfs, p, flags & DEQUEUE_SLEEP);
@@ -1408,16 +1419,14 @@ index 3e5e99432..e3650a47c 100644
 +		if (cfs_rq->curr == se)
 +			update_curr(cfs_rq);
 +		bore_note_sleep(p, rq_clock(rq));
-+		if (p->in_iowait ||
-+		    !(READ_ONCE(p->__state) &
-+		      (TASK_UNINTERRUPTIBLE | TASK_RTLOCK_WAIT)))
++		if (bore_sleep_is_voluntary(p))
 +			restart_burst_bore(p);
 +	}
 +#endif /* CONFIG_SCHED_BORE */
  	if (dequeue_entities(rq, &p->se, flags) < 0)
  		return false;
  
-@@ -9315,16 +9446,25 @@ static void yield_task_fair(struct rq *rq)
+@@ -9315,16 +9444,25 @@ static void yield_task_fair(struct rq *rq)
  	/*
  	 * Are we the only task in the tree?
  	 */
@@ -1443,7 +1452,7 @@ index 3e5e99432..e3650a47c 100644
  	/*
  	 * Tell update_rq_clock() that we've just updated,
  	 * so we don't do microscopic update in schedule()
-@@ -13830,6 +13970,9 @@ static void switched_to_fair(struct rq *rq, struct task_struct *p)
+@@ -13830,6 +13968,9 @@ static void switched_to_fair(struct rq *rq, struct task_struct *p)
  	WARN_ON_ONCE(p->se.sched_delayed);
  
  	attach_task_cfs_rq(p);

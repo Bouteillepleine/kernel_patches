@@ -231,13 +231,14 @@ new file mode 100644
 index 000000000..08316ffa2
 --- /dev/null
 +++ b/kernel/sched/bore.c
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,493 @@
 +/*
 + *  Burst-Oriented Response Enhancer (BORE) CPU Scheduler
 + *  Copyright (C) 2021-2025 Masahito Suzuki <firelzrd@gmail.com>
 + */
 +#include <linux/cpuset.h>
 +#include <linux/sched/task.h>
++#include <linux/cgroup.h>
 +#include <linux/sched/bore.h>
 +#include "sched.h"
 +
@@ -391,13 +392,20 @@ index 000000000..08316ffa2
 +	update_penalty(p);
 +}
 +
++/* a stopped, traced or frozen task did not choose to sleep */
++static bool bore_sleep_is_voluntary(struct task_struct *p) {
++	const unsigned int forced = TASK_UNINTERRUPTIBLE | TASK_RTLOCK_WAIT |
++		__TASK_STOPPED | __TASK_TRACED | TASK_FROZEN;
++
++	return p->in_iowait ||
++		!((READ_ONCE(p->__state) & forced) || cgroup_task_frozen(p));
++}
++
 +/* called from dequeue_task_fair() when a task goes to sleep */
 +void restart_burst(struct sched_entity *se) {
 +	struct task_struct *p = task_of(se);
 +
-+	if (p->in_iowait ||
-+	    !(READ_ONCE(p->__state) &
-+	      (TASK_UNINTERRUPTIBLE | TASK_RTLOCK_WAIT)))
++	if (bore_sleep_is_voluntary(p))
 +		restart_burst_bore(p);
 +}
 +
