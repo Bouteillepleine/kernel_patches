@@ -36,6 +36,12 @@ SITES = [
     ("kernel/futex/waitwake.c",  "current->rt.bore_ms.futex_waiting = true;", ["futex_wait_queue"]),
 ]
 
+CODE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.S)
+
+def code_only(text):
+    """Blank comments and literals, keep the line numbers."""
+    return CODE.sub(lambda m: " " + "\n" * m.group(0).count("\n"), text)
+
 def enclosing(lines, idx):
     depth = 0
     for i in range(idx, -1, -1):
@@ -53,20 +59,17 @@ for rel, needle, allowed in SITES:
     fp = root / rel
     if not fp.is_file():
         problems.append(f"{rel}: missing"); continue
-    lines = fp.read_text(encoding="utf-8", errors="replace").split("\n")
+    lines = code_only(fp.read_text(encoding="utf-8", errors="replace")).split("\n")
     hits = [i for i, l in enumerate(lines) if needle in l]
     if not hits:
         problems.append(f"{rel}: hook not found: {needle!r}"); continue
-    ok = False
-    for i in hits:
-        enc = enclosing(lines, i) or ""
-        if any(a + "(" in enc or enc.strip().startswith(a) for a in allowed):
-            ok = True; break
-    if ok:
-        checked += 1
-    else:
+    stray = [enc for i in hits for enc in [enclosing(lines, i) or ""]
+             if not any(a + "(" in enc or enc.strip().startswith(a) for a in allowed)]
+    if stray:
         problems.append(f"{rel}: {needle!r} is not inside {'/'.join(allowed)}() "
-                        f"- found in {(enclosing(lines, hits[0]) or '<file scope>').strip()[:60]!r}")
+                        f"- found in {(stray[0] or '<file scope>').strip()[:60]!r}")
+    else:
+        checked += 1
 
 # ---- dead-branch identifiers (CONFIG_SCHED_BORE taken as defined)
 FDECL = re.compile(r"^(?:static\s+|extern\s+)?(?:__read_mostly\s+)?(?:const\s+)?"
