@@ -71,7 +71,7 @@ jobs:
                 experimental/bore_5.10.patch) add android12-5.10 ;;
                 experimental/bore_5.15.patch) add android13-5.15; add android14-5.15 ;;
                 experimental/bore_6.1.patch|scripts/verify_bore_61.py) add android14-6.1 ;;
-                experimental/bore_6.6.patch) add android15-6.6 ;;
+                experimental/bore_6.6.patch|scripts/verify_bore_66.py) add android15-6.6 ;;
                 experimental/bore_6.12.patch|scripts/bore_612_surgery.py|scripts/verify_bore_612.py) add android16-6.12 ;;
                 experimental/bore_6.18.patch|scripts/bore_618_surgery.py|scripts/verify_bore_618.py) add android17-6.18 ;;
               esac
@@ -310,6 +310,9 @@ jobs:
           fi
           if [ "$K" = 6.1 ]; then
             python3 -I "$SCRIPTS/verify_bore_61.py" . || { echo "::error::BORE 6.1 hook verify failed"; exit 1; }
+          fi
+          if [ "$K" = 6.6 ]; then
+            python3 -I "$SCRIPTS/verify_bore_66.py" . || { echo "::error::BORE 6.6 hook verify failed"; exit 1; }
           fi
           if [ "$K" = 6.18 ]; then
             python3 -I "$SCRIPTS/bore_618_surgery.py" || { echo "::error::BORE 6.18 surgery failed"; exit 1; }
