@@ -14,7 +14,7 @@ diff --git a/include/linux/sched.h b/include/linux/sched.h
 index 568cf78..bbba788 100644
 --- a/include/linux/sched.h
 +++ b/include/linux/sched.h
-@@ -572,6 +572,29 @@ struct sched_entity {
+@@ -572,6 +572,30 @@ struct sched_entity {
  	ANDROID_KABI_RESERVE(4);
  };
  
@@ -36,7 +36,8 @@ index 568cf78..bbba788 100644
 +	u16		prev_penalty;
 +	u16		curr_penalty;
 +	u16		penalty;
-+	bool		stop_update;
++	u8		stop_update : 1;
++	u8		boost : 7;	/* levels a lock boost lifts the task */
 +	bool		futex_waiting;
 +} __aligned(8);
 +#endif /* CONFIG_SCHED_BORE */
@@ -44,7 +45,7 @@ index 568cf78..bbba788 100644
  struct sched_rt_entity {
  	struct list_head		run_list;
  	unsigned long			timeout;
-@@ -589,10 +612,18 @@ struct sched_rt_entity {
+@@ -589,10 +613,18 @@ struct sched_rt_entity {
  	struct rt_rq			*my_q;
  #endif
  
@@ -112,7 +113,7 @@ index 0000000..f1a74e9
 +static inline bool bore_futex_waiting(struct task_struct *p)
 +{ return p->rt.bore_ms.futex_waiting; }
 +
-+extern u8   bore_prio(struct task_struct *p, int prio);
++extern u8   bore_set_prio(struct task_struct *p, int prio);
 +extern u8   effective_prio_bore(struct task_struct *p);
 +extern void load_weight_of_prio_bore(int prio, struct load_weight *lw);
 +extern void update_curr_bore(struct task_struct *p, u64 delta_exec);
@@ -305,7 +306,7 @@ new file mode 100644
 index 0000000..91db6f6
 --- /dev/null
 +++ b/kernel/sched/bore.c
-@@ -0,0 +1,594 @@
+@@ -0,0 +1,605 @@
 +/*
 + *  Burst-Oriented Response Enhancer (BORE) CPU Scheduler
 + *  Copyright (C) 2021-2025 Masahito Suzuki <firelzrd@gmail.com>
@@ -452,7 +453,7 @@ index 0000000..91db6f6
 +	se->load.inv_weight = lw.inv_weight;
 +}
 +
-+u8 bore_prio(struct task_struct *p, int prio) {
++static u8 bore_prio(struct task_struct *p, int prio) {
 +	if (static_branch_likely(&sched_bore_key))
 +		prio += bore_score(p);
 +	prio &= ~(prio >> 31);
@@ -461,8 +462,14 @@ index 0000000..91db6f6
 +	return (u8)prio;
 +}
 +
++/* prio is the level the scheduler asks for: remember how far a lock boost lifts it */
++u8 bore_set_prio(struct task_struct *p, int prio) {
++	p->rt.bore_ms.boost = max(p->static_prio - MAX_RT_PRIO - prio, 0);
++	return bore_prio(p, prio);
++}
++
 +u8 effective_prio_bore(struct task_struct *p) {
-+	return bore_prio(p, p->static_prio - MAX_RT_PRIO);
++	return bore_prio(p, p->static_prio - MAX_RT_PRIO - p->rt.bore_ms.boost);
 +}
 +
 +static void update_penalty(struct task_struct *p) {
@@ -669,6 +676,11 @@ index 0000000..91db6f6
 +
 +void task_fork_bore(struct task_struct *p,
 +	               struct task_struct *parent, u64 clone_flags, u64 now) {
++	/* the parent's lock boost is not the child's */
++	if (p->rt.bore_ms.boost) {
++		p->rt.bore_ms.boost = 0;
++		reweight_task_by_prio(p, effective_prio_bore(p));
++	}
 +	if (!static_branch_likely(&sched_bore_key) || !task_is_bore_eligible(p)) return;
 +
 +	rcu_read_lock();
@@ -935,7 +947,7 @@ index 445dee0..cb9c368 100644
  		reweight_task(p, prio);
  	} else {
 +#ifdef CONFIG_SCHED_BORE
-+		load_weight_of_prio_bore(bore_prio(p, prio), load);
++		load_weight_of_prio_bore(bore_set_prio(p, prio), load);
 +#else /* !CONFIG_SCHED_BORE */
  		load->weight = scale_load(sched_prio_to_weight[prio]);
  		load->inv_weight = sched_prio_to_wmult[prio];
@@ -1203,7 +1215,7 @@ index cd0771a..afebb03 100644
 +#ifdef CONFIG_SCHED_BORE
 +	struct load_weight lw;
 +
-+	load_weight_of_prio_bore(bore_prio(p, prio), &lw);
++	load_weight_of_prio_bore(bore_set_prio(p, prio), &lw);
 +	unsigned long weight = lw.weight;
 +
 +	reweight_entity(cfs_rq, se, weight);

@@ -24,7 +24,7 @@ SITES = [
     ("kernel/fork.c",            "list_add_tail_rcu(&p->sibling",            ["copy_process"]),
     ("kernel/exit.c",            "list_del_rcu(&p->sibling);",               ["__unhash_process"]),
     ("kernel/sched/core.c",      "sched_bore_init();",                       ["sched_init"]),
-    ("kernel/sched/core.c",      "int prio = effective_prio_bore(p);",       ["set_load_weight"]),
+    ("kernel/sched/core.c",      "int prio = bore_set_prio(p, p->static_prio - MAX_RT_PRIO);",       ["set_load_weight"]),
     ("kernel/sched/fair.c",      "update_curr_bore(task_of(curr), delta_exec)", ["update_curr"]),
     ("kernel/sched/fair.c",      "bore_futex_waiting(task_of(curr))",        ["__pick_eevdf", "pick_eevdf"]),
     ("kernel/sched/fair.c",      "bore_futex_waiting(task_of(se))",          ["place_entity"]),
@@ -35,7 +35,7 @@ SITES = [
     ("kernel/sched/fair.c",      "restart_burst_bore(p);",                   ["dequeue_task_fair"]),
     ("kernel/sched/fair.c",      "restart_burst_rescale_deadline_bore(curr);", ["yield_task_fair"]),
     ("kernel/sched/core.c",      "load_weight_of_prio_bore(prio, &lw);",     ["set_load_weight"]),
-    ("kernel/sched/core.c",      "load_weight_of_prio_bore(bore_prio(p, prio - MAX_RT_PRIO), &lw);", ["rt_mutex_setprio"]),
+    ("kernel/sched/core.c",      "load_weight_of_prio_bore(bore_set_prio(p, prio - MAX_RT_PRIO), &lw);", ["rt_mutex_setprio"]),
     ("kernel/futex/waitwake.c",  "bctx->futex_waiting = true;",              ["futex_wait_queue"]),
 ]
 

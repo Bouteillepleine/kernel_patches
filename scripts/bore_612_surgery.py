@@ -109,7 +109,7 @@ def update_curr_hook(text):
 
 BOOST_ANCHOR = ("\t\t\tlw.weight = scale_load(sched_prio_to_weight[prio - MAX_RT_PRIO]);\n"
                 "\t\t\tlw.inv_weight = sched_prio_to_wmult[prio - MAX_RT_PRIO];\n")
-BOOST_CALL = "load_weight_of_prio_bore(bore_prio(p, prio - MAX_RT_PRIO), &lw);"
+BOOST_CALL = "load_weight_of_prio_bore(bore_set_prio(p, prio - MAX_RT_PRIO), &lw);"
 
 def boost_weight(text):
     """rt_mutex_setprio() reweights a fair task from the plain nice level when a
