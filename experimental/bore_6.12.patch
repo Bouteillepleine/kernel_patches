@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..02f6fc3
 --- /dev/null
 +++ b/include/linux/sched/bore.h
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,103 @@
 +#ifndef _KERNEL_SCHED_BORE_H
 +#define _KERNEL_SCHED_BORE_H
 +
@@ -39,6 +39,7 @@ index 0000000..02f6fc3
 +	u16				penalty;
 +	bool			stop_update;
 +	bool			futex_waiting;
++	u8				boost;	/* levels a lock boost lifts the task */
 +	struct bore_bc	subtree;
 +	struct bore_bc	group;
 +};
@@ -81,10 +82,11 @@ index 0000000..02f6fc3
 +	return likely(ctx) ? ctx->penalty >> 8 : 0;
 +}
 +
-+extern u8   bore_prio(struct task_struct *p, int prio);
++extern u8   bore_set_prio(struct task_struct *p, int prio);
 +extern u8   effective_prio_bore(struct task_struct *p);
 +extern void load_weight_of_prio_bore(int prio, struct load_weight *lw);
 +extern void update_curr_bore(struct task_struct *p, u64 delta_exec);
++extern bool bore_sleep_is_voluntary(struct task_struct *p);
 +extern void restart_burst_bore(struct task_struct *p);
 +extern void restart_burst_rescale_deadline_bore(struct task_struct *p);
 +extern void task_fork_bore(struct task_struct *p, struct task_struct *parent,
@@ -283,7 +285,7 @@ new file mode 100644
 index 0000000..86c35aa
 --- /dev/null
 +++ b/kernel/sched/bore.c
-@@ -0,0 +1,633 @@
+@@ -0,0 +1,654 @@
 +/*
 + *  Burst-Oriented Response Enhancer (BORE) CPU Scheduler
 + *  Copyright (C) 2021-2025 Masahito Suzuki <firelzrd@gmail.com>
@@ -291,6 +293,7 @@ index 0000000..86c35aa
 +#include <linux/cpuset.h>
 +#include <linux/slab.h>
 +#include <linux/sched/task.h>
++#include <linux/cgroup.h>
 +#include <linux/sched/bore.h>
 +#include "sched.h"
 +
@@ -439,7 +442,7 @@ index 0000000..86c35aa
 +	se->load.inv_weight = lw.inv_weight;
 +}
 +
-+u8 bore_prio(struct task_struct *p, int prio) {
++static u8 bore_prio(struct task_struct *p, int prio) {
 +	if (static_branch_likely(&sched_bore_key))
 +		prio += bore_score(p);
 +	prio &= ~(prio >> 31);
@@ -448,8 +451,19 @@ index 0000000..86c35aa
 +	return (u8)prio;
 +}
 +
++/* prio is the level the scheduler asks for: remember how far a lock boost lifts it */
++u8 bore_set_prio(struct task_struct *p, int prio) {
++	struct bore_ctx *ctx = p_bore(p);
++
++	if (likely(ctx))
++		ctx->boost = max(p->static_prio - MAX_RT_PRIO - prio, 0);
++	return bore_prio(p, prio);
++}
++
 +u8 effective_prio_bore(struct task_struct *p) {
-+	return bore_prio(p, p->static_prio - MAX_RT_PRIO);
++	struct bore_ctx *ctx = p_bore(p);
++
++	return bore_prio(p, p->static_prio - MAX_RT_PRIO - (likely(ctx) ? ctx->boost : 0));
 +}
 +
 +static void update_penalty(struct task_struct *p) {
@@ -490,6 +504,15 @@ index 0000000..86c35aa
 +	ctx->curr_penalty = 0;
 +	ctx->burst_time = 0;
 +	update_penalty(p);
++}
++
++/* a stopped, traced or frozen task did not choose to sleep */
++bool bore_sleep_is_voluntary(struct task_struct *p) {
++	const unsigned int forced = TASK_UNINTERRUPTIBLE | TASK_RTLOCK_WAIT |
++		__TASK_STOPPED | __TASK_TRACED | TASK_FROZEN;
++
++	return p->in_iowait ||
++		!((READ_ONCE(p->__state) & forced) || cgroup_task_frozen(p));
 +}
 +
 +void restart_burst_rescale_deadline_bore(struct task_struct *p) {
@@ -952,7 +975,7 @@ index 3caa543..ec62101 100644
  void set_load_weight(struct task_struct *p, bool update_load)
  {
 +#ifdef CONFIG_SCHED_BORE
-+	int prio = effective_prio_bore(p);
++	int prio = bore_set_prio(p, p->static_prio - MAX_RT_PRIO);
 +#else /* !CONFIG_SCHED_BORE */
  	int prio = p->static_prio - MAX_RT_PRIO;
 +#endif /* CONFIG_SCHED_BORE */
@@ -1363,7 +1386,7 @@ index b5d5cc9..26007e7 100644
  			break;
  		}
  		cfs_rq = cfs_rq_of(se);
-@@ -7394,6 +7493,20 @@ static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+@@ -7394,6 +7493,18 @@ static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
  		util_est_dequeue(&rq->cfs, p);
  
  	util_est_update(&rq->cfs, p, flags & DEQUEUE_SLEEP);
@@ -1375,16 +1398,14 @@ index b5d5cc9..26007e7 100644
 +		if (cfs_rq->curr == se)
 +			update_curr(cfs_rq);
 +		bore_note_sleep(p, rq_clock(rq));
-+		if (p->in_iowait ||
-+		    !(READ_ONCE(p->__state) &
-+		      (TASK_UNINTERRUPTIBLE | TASK_RTLOCK_WAIT)))
++		if (bore_sleep_is_voluntary(p))
 +			restart_burst_bore(p);
 +	}
 +#endif /* CONFIG_SCHED_BORE */
  	if (dequeue_entities(rq, &p->se, flags) < 0)
  		return false;
  
-@@ -9068,6 +9181,11 @@ static void check_preempt_wakeup_fair(struct rq *rq, struct task_struct *p, int
+@@ -9068,6 +9179,11 @@ static void check_preempt_wakeup_fair(struct rq *rq, struct task_struct *p, int
  		goto preempt;
  	if (ignore)
  		return;
@@ -1396,7 +1417,7 @@ index b5d5cc9..26007e7 100644
  	/*
  	 * If @p has a shorter slice than current and @p is eligible, override
  	 * current's slice protection in order to allow preemption.
-@@ -9263,16 +9381,25 @@ static void yield_task_fair(struct rq *rq)
+@@ -9263,16 +9379,25 @@ static void yield_task_fair(struct rq *rq)
  	/*
  	 * Are we the only task in the tree?
  	 */
@@ -1422,7 +1443,7 @@ index b5d5cc9..26007e7 100644
  	/*
  	 * Tell update_rq_clock() that we've just updated,
  	 * so we don't do microscopic update in schedule()
-@@ -13576,6 +13703,9 @@ static void switched_to_fair(struct rq *rq, struct task_struct *p)
+@@ -13576,6 +13701,9 @@ static void switched_to_fair(struct rq *rq, struct task_struct *p)
  	SCHED_WARN_ON(p->se.sched_delayed);
  
  	attach_task_cfs_rq(p);

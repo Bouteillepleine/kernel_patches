@@ -33,12 +33,19 @@ SITES = [
     ("kernel/sched/fair.c",      "bore_credit_ns(task_of(se))",              ["place_entity"]),
     ("kernel/sched/fair.c",      "u64 slice = sysctl_sched_base_slice;",     ["set_protect_slice"]),
     ("kernel/sched/fair.c",      "do_preempt_weight(cfs_rq, pse, se)",       ["check_preempt_wakeup_fair"]),
+    ("kernel/sched/fair.c",      "if (bore_sleep_is_voluntary(p))",          ["dequeue_task_fair"]),
     ("kernel/sched/fair.c",      "restart_burst_bore(p);",                   ["dequeue_task_fair"]),
     ("kernel/sched/fair.c",      "restart_burst_rescale_deadline_bore(curr);", ["yield_task_fair"]),
     ("kernel/sched/core.c",      "load_weight_of_prio_bore(prio, &lw);",     ["set_load_weight"]),
-    ("kernel/sched/fair.c",      "place_entity(cfs_rq, se, flags);",         ["requeue_delayed_entity"]),
+    ("kernel/sched/fair.c",      "place_entity(cfs_rq, se, flags);",         ["requeue_delayed_entity", "enqueue_entity"]),
     ("kernel/futex/waitwake.c",  "bctx->futex_waiting = true;",              ["futex_do_wait"]),
 ]
+
+CODE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.S)
+
+def code_only(text):
+    """Blank comments and literals, keep the line numbers."""
+    return CODE.sub(lambda m: " " + "\n" * m.group(0).count("\n"), text)
 
 def enclosing(lines, idx):
     depth = 0
@@ -57,20 +64,17 @@ for rel, needle, allowed in SITES:
     fp = root / rel
     if not fp.is_file():
         problems.append(f"{rel}: missing"); continue
-    lines = fp.read_text(encoding="utf-8", errors="replace").split("\n")
+    lines = code_only(fp.read_text(encoding="utf-8", errors="replace")).split("\n")
     hits = [i for i, l in enumerate(lines) if needle in l]
     if not hits:
         problems.append(f"{rel}: hook not found: {needle!r}"); continue
-    ok = False
-    for i in hits:
-        enc = enclosing(lines, i) or ""
-        if any(a + "(" in enc or enc.strip().startswith(a) for a in allowed):
-            ok = True; break
-    if ok:
-        checked += 1
-    else:
+    stray = [enc for i in hits for enc in [enclosing(lines, i) or ""]
+             if not any(a + "(" in enc or enc.strip().startswith(a) for a in allowed)]
+    if stray:
         problems.append(f"{rel}: {needle!r} is not inside {'/'.join(allowed)}() "
-                        f"- found in {(enclosing(lines, hits[0]) or '<file scope>').strip()[:60]!r}")
+                        f"- found in {(stray[0] or '<file scope>').strip()[:60]!r}")
+    else:
+        checked += 1
 
 # ---- place_entity(): the BORE credit must see the final deadline and run before
 # trace_android_rvh_place_entity(), as on 6.12
@@ -86,6 +90,11 @@ else:
     if -1 in pos or pos != sorted(pos):
         problems.append("kernel/sched/fair.c: place_entity() order is not "
                         + " < ".join(seq) + f" (offsets {pos})")
+
+# ---- requeue_delayed_entity(): a requeued sleeper is placed again
+m = re.search(r"(?ms)^(?:static void )?requeue_delayed_entity\([^;{}]*\)\s*\{.*?^\}", code_only(fair))
+if not m or "place_entity(cfs_rq, se, flags);" not in m.group(0):
+    problems.append("kernel/sched/fair.c: requeue_delayed_entity() does not call place_entity()")
 
 # ---- check_preempt_wakeup_fair(): the weight bypass sits right after PREEMPT_SHORT
 m = re.search(r"(?ms)^static void check_preempt_wakeup_fair\(.*?^\}", fair)
