@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..02f6fc3
 --- /dev/null
 +++ b/include/linux/sched/bore.h
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,101 @@
 +#ifndef _KERNEL_SCHED_BORE_H
 +#define _KERNEL_SCHED_BORE_H
 +
@@ -81,6 +81,7 @@ index 0000000..02f6fc3
 +	return likely(ctx) ? ctx->penalty >> 8 : 0;
 +}
 +
++extern u8   bore_prio(struct task_struct *p, int prio);
 +extern u8   effective_prio_bore(struct task_struct *p);
 +extern void load_weight_of_prio_bore(int prio, struct load_weight *lw);
 +extern void update_curr_bore(struct task_struct *p, u64 delta_exec);
@@ -282,7 +283,7 @@ new file mode 100644
 index 0000000..86c35aa
 --- /dev/null
 +++ b/kernel/sched/bore.c
-@@ -0,0 +1,630 @@
+@@ -0,0 +1,633 @@
 +/*
 + *  Burst-Oriented Response Enhancer (BORE) CPU Scheduler
 + *  Copyright (C) 2021-2025 Masahito Suzuki <firelzrd@gmail.com>
@@ -438,14 +439,17 @@ index 0000000..86c35aa
 +	se->load.inv_weight = lw.inv_weight;
 +}
 +
-+u8 effective_prio_bore(struct task_struct *p) {
-+	int prio = p->static_prio - MAX_RT_PRIO;
++u8 bore_prio(struct task_struct *p, int prio) {
 +	if (static_branch_likely(&sched_bore_key))
 +		prio += bore_score(p);
 +	prio &= ~(prio >> 31);
 +	s32 diff = prio - BORE_MAX_PRIO;
 +	prio -= (diff & ~(diff >> 31));
 +	return (u8)prio;
++}
++
++u8 effective_prio_bore(struct task_struct *p) {
++	return bore_prio(p, p->static_prio - MAX_RT_PRIO);
 +}
 +
 +static void update_penalty(struct task_struct *p) {

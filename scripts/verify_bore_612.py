@@ -34,6 +34,7 @@ SITES = [
     ("kernel/sched/fair.c",      "restart_burst_bore(p);",                   ["dequeue_task_fair"]),
     ("kernel/sched/fair.c",      "restart_burst_rescale_deadline_bore(curr);", ["yield_task_fair"]),
     ("kernel/sched/core.c",      "load_weight_of_prio_bore(prio, &lw);",     ["set_load_weight"]),
+    ("kernel/sched/core.c",      "load_weight_of_prio_bore(bore_prio(p, prio - MAX_RT_PRIO), &lw);", ["rt_mutex_setprio"]),
     ("kernel/futex/waitwake.c",  "bctx->futex_waiting = true;",              ["futex_wait_queue"]),
 ]
 
@@ -60,6 +61,10 @@ for rel, needle, allowed in SITES:
         # set_protect_slice only exists on the run-to-parity trees
         if needle.startswith("u64 slice ="):
             print(f"  skip  {rel}: no set_protect_slice in this tree"); continue
+        if allowed == ["rt_mutex_setprio"]:
+            m = re.search(r"^void rt_mutex_setprio\(.*?^\}", "\n".join(lines), re.S | re.M)
+            if m and "reweight_task" not in m.group(0):
+                print(f"  skip  {rel}: no reweight in rt_mutex_setprio in this tree"); continue
         problems.append(f"{rel}: hook not found: {needle!r}"); continue
     ok = False
     for i in hits:

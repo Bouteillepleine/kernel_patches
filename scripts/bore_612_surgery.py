@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Post-patch surgery for experimental/bore_6.12.patch.
 
-Three transforms that cannot live in the patch because their context varies
+Four transforms that cannot live in the patch because their context varies
 across the OnePlus 6.12 trees. Run from the kernel source root AFTER applying
 bore_6.12.patch. Idempotent; exits non-zero if a transform cannot be placed.
 
@@ -10,6 +10,7 @@ bore_6.12.patch. Idempotent; exits non-zero if a transform cannot be placed.
 import argparse, re, sys, pathlib
 
 FAIR = pathlib.Path("kernel/sched/fair.c")
+CORE = pathlib.Path("kernel/sched/core.c")
 BORE = pathlib.Path("kernel/sched/bore.c")
 SCHED_H = pathlib.Path("include/linux/sched.h")
 BORE_H = pathlib.Path("include/linux/sched/bore.h")
@@ -106,6 +107,29 @@ def update_curr_hook(text):
              "#endif /* CONFIG_SCHED_BORE */\n")
     return text.replace(UPDATE_CURR_ANCHOR, block, 1), "applied"
 
+BOOST_ANCHOR = ("\t\t\tlw.weight = scale_load(sched_prio_to_weight[prio - MAX_RT_PRIO]);\n"
+                "\t\t\tlw.inv_weight = sched_prio_to_wmult[prio - MAX_RT_PRIO];\n")
+BOOST_CALL = "load_weight_of_prio_bore(bore_prio(p, prio - MAX_RT_PRIO), &lw);"
+
+def boost_weight(text):
+    """rt_mutex_setprio() reweights a fair task from the plain nice level when a
+    PI boost starts or ends, which drops the BORE score from its weight."""
+    m = re.search(r"^void rt_mutex_setprio\(struct task_struct \*p.*?^\}", text, re.S | re.M)
+    if not m:
+        fail("rt_mutex_setprio() not found in core.c")
+    body = m.group(0)
+    if BOOST_CALL in body:
+        return text, "already applied"
+    if "reweight_task" not in body:
+        return text, "not needed (no reweight in this tree)"
+    if body.count("reweight_task") != 1 or body.count(BOOST_ANCHOR) != 1:
+        fail("rt_mutex_setprio() reweights in a form this script does not know")
+    new = body.replace(BOOST_ANCHOR, BOOST_ANCHOR +
+                       "#ifdef CONFIG_SCHED_BORE\n"
+                       f"\t\t\t{BOOST_CALL}\n"
+                       "#endif /* CONFIG_SCHED_BORE */\n")
+    return text[:m.start()] + new + text[m.end():], "applied"
+
 def dormant(text):
     """sched_bore=0 alone is NOT enough: every hot path gates on the static key,
     which is DEFINE_STATIC_KEY_TRUE and only flipped by a sysctl write."""
@@ -143,7 +167,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dormant", action="store_true")
     a = ap.parse_args()
-    for f in (FAIR, BORE, SCHED_H, BORE_H):
+    for f in (FAIR, CORE, BORE, SCHED_H, BORE_H):
         if not f.is_file():
             fail(f"{f} not found - run from the kernel source root")
     print(f"bore-surgery: task_struct kabi:  {kabi_slot()}")
@@ -158,6 +182,11 @@ def main():
     print(f"bore-surgery: set_protect_slice: {s1}")
     print(f"bore-surgery: pick-eevdf guard:  {s2}")
     print(f"bore-surgery: update_curr hook:  {s4}")
+
+    c = CORE.read_text(encoding="utf-8")
+    c, s5 = boost_weight(c)
+    CORE.write_text(c, encoding="utf-8")
+    print(f"bore-surgery: PI boost weight:   {s5}")
 
     if a.dormant:
         b = BORE.read_text(encoding="utf-8")
