@@ -1,0 +1,14 @@
+# The KernelSU Next files this set patches, as the builder has them right before the enable
+# patch: after its own manager patches and the NoMount stack, not a plain clone.
+# A mismatch is a warning. Refresh from the sums the builder prints then.
+# KernelSU Next 5f62366c8d74fafea80c6911068fdc37b1cc7312, susfs 14492f40.
+5b831712da5fa5a5006746e61b5f9cf3d4a931664478bf97bb8033d21c3ae44f  kernel/Kbuild
+1f3c62bb57feb89067992022e0783a4fb4e050af1e6a4dfa1996118fa1a340a8  kernel/core/init.c
+84d6add16c11d4906a51a92c95055a65f2cc801f99ed1b0a9c2667b61f25b439  kernel/feature/kernel_umount.c
+1cd5931ee3d6ee87e92483ba07f623687941486e295d87c2baab1effbeeec453  kernel/feature/selinux_hide.c
+64e62654643e3d3e73e0fcb1849aa3f2bf33728624347293491ec4b16e9fbab4  kernel/feature/sucompat.c
+4d711ab18d78b9aa6355806e9161493e21baa8fd91caf9daf4adf59fd6d35696  kernel/hook/setuid_hook.c
+d81f5348654e5b7409b674c91196a0c1674640d01e6e71152694e8ed4292b0ec  kernel/selinux/rules.c
+18f95b63742edcd8d57da2e6ca295153a0e157e270dc05e368777585c160afdc  kernel/selinux/sepolicy.c
+1fb44787cce06cab98fed7262b33294b2ab36c5db73090e8bab1ffc4485d1273  kernel/supercall/dispatch.c
+056e1c276b06570dfebb254cfca9df3d077bb3f1ca79f4986e40d12b47a66c0c  kernel/supercall/supercall.c
