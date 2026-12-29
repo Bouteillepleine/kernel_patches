@@ -1,4 +1,7 @@
 # patch|file|fixed (skip if regex found)|requires (n/a if regex absent) -- consulted only when no variant applies
 0002-ashmem-empty-range|drivers/staging/android/ashmem_range.rs|requires|LRU_COUNT
+# must: text the finished tree has to contain, whichever variant was used
+0002-ashmem-empty-range|drivers/staging/android/ashmem*.rs|must|^\s*if len == 0 \{
+0007-ashmem-lru-count|drivers/staging/android/ashmem_range.rs|must|LRU_COUNT_SATURATED
 0007-ashmem-lru-count|drivers/staging/android/ashmem_range.rs|requires|LRU_COUNT
 0003-f2fs-discard-hang|fs/f2fs/segment.c|requires|f2fs_is_suspending

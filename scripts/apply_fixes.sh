@@ -28,5 +28,12 @@ for n in $(ls "$D" | sed -nE 's/^([0-9]{4}-[A-Za-z0-9-]+)(\.v[0-9]+)?\.patch$/\1
     done < "$D/markers"
   fi
   [ -n "$r" ] || { echo "::error::$n does not apply to this tree"; exit 1; }
+  # A variant can reverse cleanly and still lack part of the fix.
+  if [ "$r" != "not applicable" ] && [ -f "$D/markers" ]; then
+    while IFS='|' read -r p f kind re; do
+      [ "$p" = "$n" ] && [ "$kind" = must ] || continue
+      grep -qsP -- "$re" $f || { echo "::error::$n: $r, but its check is not in $f"; exit 1; }
+    done < "$D/markers"
+  fi
   echo "$n: $r"
 done
