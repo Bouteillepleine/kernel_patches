@@ -4,10 +4,8 @@
 Four transforms that cannot live in the patch because their context varies
 across the OnePlus 6.12 trees. Run from the kernel source root AFTER applying
 bore_6.12.patch. Idempotent; exits non-zero if a transform cannot be placed.
-
-  --dormant   additionally ship BORE compiled-in but inactive
 """
-import argparse, re, sys, pathlib
+import re, sys, pathlib
 
 FAIR = pathlib.Path("kernel/sched/fair.c")
 CORE = pathlib.Path("kernel/sched/core.c")
@@ -130,23 +128,6 @@ def boost_weight(text):
                        "#endif /* CONFIG_SCHED_BORE */\n")
     return text[:m.start()] + new + text[m.end():], "applied"
 
-def dormant(text):
-    """sched_bore=0 alone is NOT enough: every hot path gates on the static key,
-    which is DEFINE_STATIC_KEY_TRUE and only flipped by a sysctl write."""
-    out, notes = text, []
-    for old, new, what in (
-        ("DEFINE_STATIC_KEY_TRUE(sched_bore_key);",
-         "DEFINE_STATIC_KEY_FALSE(sched_bore_key);", "static key"),
-        ("u8   __read_mostly sched_bore                   = 1;",
-         "u8   __read_mostly sched_bore                   = 0;", "sched_bore"),
-    ):
-        if new in out and old not in out:
-            notes.append(f"{what} already dormant"); continue
-        if out.count(old) != 1:
-            fail(f"dormant: expected 1 occurrence of the {what} initialiser, got {out.count(old)}")
-        out = out.replace(old, new, 1); notes.append(f"{what} -> dormant")
-    return out, "; ".join(notes)
-
 def kabi_slot():
     """p_bore() casts task_struct.__kabi_reserved8, which still compiles after ACK
     puts a field there (slot 3 went to user_dumpable in 2026-09). Require a plain
@@ -164,9 +145,6 @@ def kabi_slot():
     return f"slot {SLOT} free"
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--dormant", action="store_true")
-    a = ap.parse_args()
     for f in (FAIR, CORE, BORE, SCHED_H, BORE_H):
         if not f.is_file():
             fail(f"{f} not found - run from the kernel source root")
@@ -188,11 +166,6 @@ def main():
     CORE.write_text(c, encoding="utf-8")
     print(f"bore-surgery: PI boost weight:   {s5}")
 
-    if a.dormant:
-        b = BORE.read_text(encoding="utf-8")
-        b, s3 = dormant(b)
-        BORE.write_text(b, encoding="utf-8")
-        print(f"bore-surgery: dormant:           {s3}")
 
 if __name__ == "__main__":
     main()

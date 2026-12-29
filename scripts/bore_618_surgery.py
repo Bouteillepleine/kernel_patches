@@ -7,11 +7,10 @@ The 6.18 patch carries every hook but one. What is left:
   - insert the wakeup-preempt weight hook in the form the tree's
     check_preempt_wakeup_fair() uses (6.18.21 do_preempt_short, or the
     preempt_action rework ACK took later; -F3 misplaces a fixed hunk silently)
-  - --dormant   additionally ship BORE compiled-in but inactive
 
 Run from the kernel source root AFTER applying bore_6.18.patch. Idempotent.
 """
-import argparse, re, sys, pathlib
+import re, sys, pathlib
 
 BORE = pathlib.Path("kernel/sched/bore.c")
 SCHED_H = pathlib.Path("include/linux/sched.h")
@@ -92,27 +91,7 @@ def preempt_hook(text):
     new = rx.sub(lambda a: a.group(0) + block, body, count=1)
     return text[:m.start()] + new + text[m.end():], f"{name} form inserted"
 
-def dormant(text):
-    """sched_bore=0 alone is enough at boot (sched_bore_init() disables the key),
-    but flip the key too so a dormant build never runs a hot path before init."""
-    out, notes = text, []
-    for old, new, what in (
-        ("DEFINE_STATIC_KEY_TRUE(sched_bore_key);",
-         "DEFINE_STATIC_KEY_FALSE(sched_bore_key);", "static key"),
-        ("u8   __read_mostly sched_bore                   = 1;",
-         "u8   __read_mostly sched_bore                   = 0;", "sched_bore"),
-    ):
-        if new in out and old not in out:
-            notes.append(f"{what} already dormant"); continue
-        if out.count(old) != 1:
-            fail(f"dormant: expected 1 occurrence of the {what} initialiser, got {out.count(old)}")
-        out = out.replace(old, new, 1); notes.append(f"{what} -> dormant")
-    return out, "; ".join(notes)
-
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--dormant", action="store_true")
-    a = ap.parse_args()
     for f in (BORE, SCHED_H, BORE_H, FAIR):
         if not f.is_file():
             fail(f"{f} not found - run from the kernel source root")
@@ -120,10 +99,6 @@ def main():
     t, s = preempt_hook(FAIR.read_text(encoding="utf-8"))
     FAIR.write_text(t, encoding="utf-8")
     print(f"bore-surgery: wakeup preempt:    {s}")
-    if a.dormant:
-        b, s = dormant(BORE.read_text(encoding="utf-8"))
-        BORE.write_text(b, encoding="utf-8")
-        print(f"bore-surgery: dormant:           {s}")
 
 if __name__ == "__main__":
     main()
