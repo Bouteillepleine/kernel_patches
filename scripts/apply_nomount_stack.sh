@@ -964,9 +964,12 @@ verify_pathhide() {
     infn "$d/fs/proc/task_mmu.c" '^void task_mem' 'pathhide_hidden_vm_pages'         "_pathhide: the VmSize/VmPeak deduction is not inside task_mem() -- summing the visible maps ranges against VmSize is exact arithmetic, which is what makes it worth closing while RSS is deliberately left alone"
     infn "$d/fs/proc/task_mmu.c" '^unsigned long task_statm' 'pathhide_hidden_vm_pages'         "_pathhide: the statm size deduction is not inside task_statm()"
     local f
-    for f in show_map show_smap show_smaps_rollup show_numa_map pagemap_pmd_range; do
+    for f in show_map show_smap show_numa_map pagemap_pmd_range; do
         calls "$d/fs/proc/task_mmu.c" "$f" pathhide_match_file 1
     done
+    # 6.6 and 6.12 count the next mapping in a second place after a pause of the lock
+    f="$(grep -c 'Case 1 and 2 above' "$d/fs/proc/task_mmu.c" || true)"
+    calls "$d/fs/proc/task_mmu.c" show_smaps_rollup pathhide_match_file "$((1 + f))"
     calls "$d/fs/proc/task_mmu.c" task_mem pathhide_hidden_vm_pages 1
     calls "$d/fs/proc/task_mmu.c" task_statm pathhide_hidden_vm_pages 1
     calls "$d/fs/proc/task_mmu.c" task_vsize pathhide_hidden_vm_pages 1

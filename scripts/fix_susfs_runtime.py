@@ -14,7 +14,8 @@ Repairs that need the tree as SUSFS left it, for every manager:
 - folder listings are filtered by name where the inode number says nothing
 - fdinfo: a path that is too long no longer crashes, and no mount id of a hidden mount
 - sus_kstat shows the mount id the reader has, mountinfo no id of a hidden mount
-- pagemap: a sus_map mapping looks like a hole
+- pagemap and smaps_rollup: a sus_map mapping looks like a hole, also after a pause
+- a copy of an early root mount gives its mount id back
 A tree without SUSFS is left alone. A shape it does not know is an error.
 """
 import os, re, subprocess, sys
@@ -87,6 +88,20 @@ def mount_ids():
         die("the ids of hidden mounts are allocated in a new way (%d, %d)" % (c, i))
     write(p, n)
     print("hidden mounts: unique ids from a range of their own")
+
+
+def unshared_flag():
+    """A copy of a mount root unshared early takes a normal id, but kept the flag that says never free it."""
+    p = C + "/fs/namespace.c"
+    s = read(p)
+    f = "VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT"
+    want(s, f, "fs/namespace.c")
+    b = body(s, "clone_mnt", "fs/namespace.c")
+    if "mnt_flags &= ~" + f not in b:
+        a = "\tif (unlikely(is_mnt_ksu_unshared))\n\t\tmnt->mnt.mnt_flags |= " + f + ";\n"
+        s = s.replace(b, sub(b, a, "\tmnt->mnt.mnt_flags &= ~" + f + ";\n" + a, "clone_mnt()"))
+        write(p, s)
+        print("mount ids: a copy of an early root mount gives its id back")
 
 
 def unlock_watch():
@@ -405,12 +420,27 @@ def pagemap():
         print("pagemap: a sus_map mapping looks like a hole")
 
 
+def rollup():
+    """After a pause of the lock, 6.6 and 6.12 count the next mapping without asking."""
+    p = C + "/fs/proc/task_mmu.c"
+    s = read(p)
+    b = body(s, "show_smaps_rollup", "fs/proc/task_mmu.c")
+    a = "\t\t\t/* Case 1 and 2 above */\n\t\t\tif (vma->vm_start >= last_vma_end) {\n"
+    n = ("#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+         "\t\t\t\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n\t\t\t\t\tcontinue;\n"
+         "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n")
+    if a in b and a + n not in b:
+        write(p, s.replace(b, sub(b, a, a + n, "show_smaps_rollup()")))
+        print("smaps_rollup: a sus_map mapping stays out after a pause")
+
+
 if not read(C + "/fs/susfs.c"):
     print("no SUSFS in this tree")
     sys.exit(0)
 want(read(C + "/fs/susfs.c"), "susfs_is_inode_sus_path", "fs/susfs.c")
 show_guards()
 mount_ids()
+unshared_flag()
 unlock_watch()
 umount_order()
 marks()
@@ -420,3 +450,4 @@ fdinfo()
 kstat_mnt_id()
 mountinfo()
 pagemap()
+rollup()
