@@ -68,9 +68,9 @@ index 4bde922..db2b661 100644
  
  	if (icsk->icsk_ca_ops &&
 -	    (icsk->icsk_ca_ops->flags & TCP_CONG_HAS_LOSS_HOOK))
--		return *(struct bbr3 **)inet_csk_ca(sk);
+-		return *((struct bbr3 **)inet_csk_ca(sk) + 12);
 +	    (icsk->icsk_ca_ops->flags & TCP_CONG_HAS_LOSS_HOOK)) {
-+		bbr = *(struct bbr3 **)inet_csk_ca(sk);
++		bbr = *((struct bbr3 **)inet_csk_ca(sk) + 12);
 +		if (bbr && bbr->owner == sk)
 +			return bbr;
 +	}
@@ -85,8 +85,8 @@ index 256e6ef..147a160 100644
   */
  static inline struct bbr3 *bbr3_get_priv(const struct sock *sk)
  {
--	return *(struct bbr3 **)inet_csk_ca(sk);
-+	struct bbr3 *bbr = *(struct bbr3 **)inet_csk_ca(sk);
+-	return *((struct bbr3 **)inet_csk_ca(sk) + 12);
++	struct bbr3 *bbr = *((struct bbr3 **)inet_csk_ca(sk) + 12);
 +
 +	return (bbr && bbr->owner == sk) ? bbr : NULL;
  }
@@ -122,7 +122,7 @@ index ce5ce23..515f6ce 100644
  	if (ca_ops && (ca_ops->flags & TCP_CONG_HAS_LOSS_HOOK)) {
  		void (*hook)(struct sock *, const struct sk_buff *);
  
--		bbr3 = *(struct bbr3 **)inet_csk_ca(sk);
+-		bbr3 = *((struct bbr3 **)inet_csk_ca(sk) + 12);
 +		bbr3 = bbr3_ctx_if_active(sk);
  		hook = bbr3 ? READ_ONCE(bbr3->skb_marked_lost) : NULL;
  		if (hook)
