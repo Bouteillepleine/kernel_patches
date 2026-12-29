@@ -1,6 +1,6 @@
 name: 🧪 run the builders' patch steps on every tree
 
-# CVE, KernelSU Next, NoMount, SUSFS, NTSync, KABI, HMBIRD, Droidspaces, BBRv3, vendor modules,
+# CVE, root manager, NoMount, SUSFS, NTSync, KABI, HMBIRD, Droidspaces, BBRv3, vendor modules,
 # BORE and ADIOS: the builder's own steps, on the trees its manifests pin. Nothing is compiled.
 
 on:
@@ -19,26 +19,30 @@ on:
   workflow_dispatch:
     inputs:
       builder:
-        description: 'builder repo to take the steps, configs and manifests from'
+        description: 'one builder repo to take the steps, configs and manifests from, empty = all three'
         required: false
-        default: 'Bouteillepleine/OnePlus-KsuNext_NMS'
+        default: ''
 
 permissions:
   contents: read
 
 jobs:
   steps:
-    name: steps (${{ matrix.kv }})
+    name: steps (${{ matrix.kv }}, ${{ matrix.builder }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         kv: ['5.10', '5.15', '6.1', '6.6', '6.12', '6.18']
+        builder: ${{ fromJSON(inputs.builder && format('["{0}"]', inputs.builder) || '["Bouteillepleine/OnePlus-KsuNext_NMS", "Bouteillepleine/OnePlus-SukiSu_NMS", "Bouteillepleine/OnePlus-BakaSu_NMS"]') }}
+        exclude:  # no 6.18 config there
+          - { kv: '6.18', builder: Bouteillepleine/OnePlus-SukiSu_NMS }
+          - { kv: '6.18', builder: Bouteillepleine/OnePlus-BakaSu_NMS }
     steps:
       - uses: actions/checkout@v6
       - uses: actions/checkout@v6
         with:
-          repository: ${{ inputs.builder || 'Bouteillepleine/OnePlus-KsuNext_NMS' }}
+          repository: ${{ matrix.builder }}
           path: .builder
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq dos2unix
       - run: python3 scripts/ci_builder_steps.py .builder ${{ matrix.kv }} "$RUNNER_TEMP/steps"

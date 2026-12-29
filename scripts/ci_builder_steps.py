@@ -14,8 +14,16 @@ import yaml
 KP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 B, KV = os.path.abspath(sys.argv[1]), sys.argv[2]
 WORK = os.path.abspath(sys.argv[3] if len(sys.argv) > 3 else "steps-work")
-HIDING = ["Add KernelSU Next", "Fix KSU SELinux symbol calls under CFI", "Apply NoMount (hookless) Patch",
-          "Record NoMount Version", "Verify NoMount stack", "Apply SUSFS", "Keep app seccomp filters when KSU grants root"]
+GH = "https://github.com/"
+ACTION = {re.sub(r"^[^A-Za-z]+", "", s.get("name", "")): s
+          for s in yaml.safe_load(open(B + "/.github/actions/build-kernel/action.yml"))["runs"]["steps"] if "run" in s}
+# the root manager: the step that adds it, its own extra steps, the address the step clones, its folder
+MANAGERS = [("Add KernelSU Next", ["Fix KSU SELinux symbol calls under CFI"], GH + "KernelSU-Next/KernelSU-Next", "KernelSU-Next"),
+            ("Add SukiSU", [], "https://codeberg.org/shirkneko/SukiSU", "KernelSU"),
+            ("Add BakaSU", [], GH + "Baka-SU/BakaSU", "KernelSU")]
+ADD, OWN, KSU_URL, KSU_DIR = next((m for m in MANAGERS if m[0] in ACTION), MANAGERS[0])
+HIDING = [ADD, *OWN, "Apply NoMount (hookless) Patch", "Record NoMount Version", "Verify NoMount stack", "Apply SUSFS",
+          "Keep app seccomp filters when KSU grants root"]
 STEPS = ["Clean Up ABI Protected Exports", "Fix OPlus duplicate exports", "Fix OPlus task_struct KABI slots",
          "Fix OPlus sched_ext leak", "Pin KABI type strings", "Fix MTK firmware dotdot exception",
          "Apply CVE backports", *HIDING, "Apply Other Patches", "Apply NTSync Patch", "Apply Unicode Fix Patch",
@@ -29,7 +37,6 @@ EXTRA = ["Makefile", "include/linux/sched.h", "include/linux/mm_types.h", "kerne
          "drivers/Makefile", "drivers/Kconfig", "security/selinux/Makefile", "include/linux", "arch/arm64/include"]
 SUSFS_BRANCH = {"5.10": "gki-android12-5.10", "5.15": "gki-android13-5.15", "6.1": "gki-android14-6.1",
                 "6.6": "gki-android15-6.6"}.get(KV, "gki-android16-6.12")
-GH = "https://github.com/"
 
 
 def touched():
@@ -48,7 +55,7 @@ def touched():
 def sources():
     """The root manager and SUSFS at the builder's pins, and NoMount: one download for all trees."""
     pins = json.load(open(B + "/.github/pins.json"))
-    for d, url, rev in (("ksu", GH + "KernelSU-Next/KernelSU-Next", pins["ksu"]["sha"]),
+    for d, url, rev in (("ksu", KSU_URL, pins["ksu"]["sha"]),
                         ("susfs", "https://gitlab.com/simonpunk/susfs4ksu.git", pins["susfs"][SUSFS_BRANCH]),
                         ("nm", GH + "Bouteillepleine/NoMount-Suite.git", "main")):
         g = ["git", "-C", f"{SRC}/{d}"]
@@ -120,6 +127,11 @@ def run(item):
         kp = w + "/kp"
         shutil.copytree(KP, kp, ignore=shutil.ignore_patterns(".git", ".verify", "steps-work", "ccache", os.path.basename(WORK)))
         os.makedirs(w + "/tmp")
+        # some builders rewrite the SUSFS patch in place, and call scripts of their own
+        shutil.copytree(SRC + "/susfs", w + "/susfs", ignore=shutil.ignore_patterns(".git"))
+        for d in (".github", "configs", "patches"):
+            if os.path.exists(f"{B}/{d}"):
+                os.symlink(f"{B}/{d}", f"{w}/{d}")
         if not os.path.exists(k + "/modules.bzl"):
             open(k + "/modules.bzl", "w").close()
         sub = re.search(r"^SUBLEVEL *= *(\d+)", open(k + "/Makefile").read(), re.M)[1]
@@ -134,10 +146,10 @@ def run(item):
                    OP_UNICODE="true", OP_BBR3="true", OP_DS="true", OP_KABI_PIN=c.get("kabi_pin") or "",
                    OP_BLACKLIST_MODULES=c["blacklist_modules"], OP_RUST_BUILD=rust)
         # the steps clone from GitHub, git answers from the copies above
-        env.update(OP_NMS="true", SUSFS_ON="true", NOMOUNT_REF=NM_REF, KSU_FOLDER=w + "/kernel_platform/KernelSU-Next",
-                   SUSFS_FOLDER=SRC + "/susfs", SUSFS_KERNEL_BRANCH=SUSFS_BRANCH, ARTIFACTS_FOLDER=w + "/tmp",
+        env.update(OP_NMS="true", SUSFS_ON="true", NOMOUNT_REF=NM_REF, KSU_FOLDER=f"{w}/kernel_platform/{KSU_DIR}",
+                   SUSFS_FOLDER=w + "/susfs", SUSFS_KERNEL_BRANCH=SUSFS_BRANCH, ARTIFACTS_FOLDER=w + "/tmp",
                    GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0=f"url.{SRC}/ksu.insteadOf",
-                   GIT_CONFIG_VALUE_0=GH + "KernelSU-Next/KernelSU-Next", GIT_CONFIG_KEY_1=f"url.{SRC}/nm.insteadOf",
+                   GIT_CONFIG_VALUE_0=KSU_URL, GIT_CONFIG_KEY_1=f"url.{SRC}/nm.insteadOf",
                    GIT_CONFIG_VALUE_1=GH + "Bouteillepleine/NoMount-Suite.git")
         sh(["git", "init", "-q"], w + "/kernel_platform")
         for f in ("genv", "gout", "gsum"):
@@ -184,8 +196,6 @@ def run(item):
     return not bad
 
 
-ACTION = {re.sub(r"^[^A-Za-z]+", "", s.get("name", "")): s
-          for s in yaml.safe_load(open(B + "/.github/actions/build-kernel/action.yml"))["runs"]["steps"] if "run" in s}
 # the builders' CVE step reads these names only
 left = [f for f in sorted(glob.glob(f"{KP}/common/cve/{KV}/*"))
         if not re.fullmatch(r"\d{4}-CVE-\d+-\d+(\.v\d+)?\.patch|markers", os.path.basename(f))]
