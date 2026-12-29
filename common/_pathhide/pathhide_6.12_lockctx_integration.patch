@@ -1,0 +1,77 @@
+--- a/fs/proc/task_mmu.c
++++ b/fs/proc/task_mmu.c
+@@ -593,6 +593,10 @@ show_map_vma(struct seq_file *m, struct
+ static int show_map(struct seq_file *m, void *v)
+ {
+ 	struct vm_area_struct *vma = v;
++	extern bool pathhide_match_file(struct file *file);
++
++	if (vma->vm_file && pathhide_match_file(vma->vm_file))
++		return 0;
+ 
+ 	if (vma_data_pages(vma))
+ 		show_map_vma(m, vma);
+@@ -703,6 +707,7 @@ static struct vm_area_struct *query_matc
+ 						 unsigned long addr, u32 flags)
+ {
+ 	struct vm_area_struct *vma;
++	extern bool pathhide_match_file(struct file *file);
+ 
+ next_vma:
+ 	vma = query_vma_find_by_addr(lock_ctx, addr);
+@@ -712,6 +717,9 @@ next_vma:
+ 	if (!vma)
+ 		goto no_vma;
+ 
++	if (vma->vm_file && pathhide_match_file(vma->vm_file))
++		goto skip_vma;
++
+ 	/* user requested only file-backed VMA, keep iterating */
+ 	if ((flags & PROCMAP_QUERY_FILE_BACKED_VMA) && !vma->vm_file)
+ 		goto skip_vma;
+@@ -1548,6 +1556,10 @@ static int show_smap(struct seq_file *m,
+ 	struct proc_maps_private *priv = m->private;
+ 	struct vm_area_struct *vma = v;
+ 	struct mem_size_stats mss = {};
++	extern bool pathhide_match_file(struct file *file);
++
++	if (vma->vm_file && pathhide_match_file(vma->vm_file))
++		return 0;
+ 
+ 	if (!vma_data_pages(vma))
+ 		goto show_pad;
+@@ -1589,6 +1601,7 @@ static int show_smaps_rollup(struct seq_
+ 	loff_t pos = 0;
+ 	int ret = 0;
+ 	int nr_contended = 0;
++	extern bool pathhide_match_file(struct file *file);
+ 
+ 	priv->task = get_proc_task(priv->inode);
+ 	if (!priv->task)
+@@ -1618,6 +1631,11 @@ static int show_smaps_rollup(struct seq_
+ 			goto out_unlock;
+ 		}
+ 
++		if (vma->vm_file && pathhide_match_file(vma->vm_file)) {
++			vma = proc_get_vma(m, &pos);
++			continue;
++		}
++
+ 		if (vma->vm_start < last_vma_end) {
+ 			/*
+ 			 * After retaking the lock, already reported VMA grew
+@@ -3523,10 +3541,14 @@ static int show_numa_map(struct seq_file
+ 	struct mempolicy *pol;
+ 	pgoff_t ilx;
+ 	int nid;
++	extern bool pathhide_match_file(struct file *file);
+ 
+ 	if (!mm)
+ 		return 0;
+ 
++	if (file && pathhide_match_file(file))
++		return 0;
++
+ 	/* Ensure we start with an empty set of numa_maps statistics. */
+ 	memset(md, 0, sizeof(*md));
+ 
