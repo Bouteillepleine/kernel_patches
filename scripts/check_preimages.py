@@ -55,6 +55,7 @@ def hunks(path, want_added=False):
         lines.pop()  # trailing-newline artefact, not a blank context line
 
     target, cur, add = None, None, None
+    old = new = 0  # lines the hunk header still promises
 
     def emit():
         if want_added:
@@ -62,32 +63,33 @@ def hunks(path, want_added=False):
         return (target, "".join(cur))
 
     for ln in lines:
-        if ln.startswith("--- a/"):
-            if cur is not None:
-                yield emit()
-                cur = add = None
-            target = ln[6:].strip()
-        elif ln.startswith("+++ "):
-            continue
-        elif ln.startswith("@@"):
-            if cur is not None:
-                yield emit()
+        if cur is not None and old <= 0 and new <= 0:
+            # Complete: a mail trailer or "--- /dev/null" is no removed line.
+            yield emit()
+            cur = add = None
+        if cur is None and ln.startswith("--- "):
+            target = ln[6:].strip() if ln.startswith("--- a/") else None
+        elif cur is None and ln.startswith("@@"):
+            m = re.match(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", ln)
+            if not m:
+                sys.exit(f"::error::{path}: unreadable hunk header: {ln}")
+            old, new = (1 if g is None else int(g) for g in m.groups())
             cur, add = [], []
         elif cur is not None:
-            if ln.startswith((" ", "-")):
-                cur.append(ln[1:] + "\n")
-                if ln[0] == " ":
-                    add.append(ln[1:] + "\n")
-            elif ln.startswith("+"):
+            if ln.startswith("+"):
                 add.append(ln[1:] + "\n")
-            elif ln == "":
-                # A context line that is genuinely blank; some editors drop the
-                # leading space. Treat it as context rather than as the end.
-                cur.append("\n")
-                add.append("\n")
-            else:
-                yield emit()
-                cur = add = None
+                new -= 1
+            elif ln.startswith("-"):
+                cur.append(ln[1:] + "\n")
+                old -= 1
+            elif ln.startswith(" ") or ln == "":
+                # Some editors drop the leading space of a blank context line.
+                cur.append(ln[1:] + "\n")
+                add.append(ln[1:] + "\n")
+                old -= 1
+                new -= 1
+            elif not ln.startswith("\\"):
+                sys.exit(f"::error::{path}: hunk shorter than its header at: {ln}")
     if cur is not None:
         yield emit()
 
