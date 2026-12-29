@@ -1,4 +1,7 @@
 # patch|file|kind|value -- consulted only when no variant applies; minsub: n/a if SUBLEVEL < value
+0901-CVE-2026-64469|drivers/android/binder.c|fixed|^\ttarget_proc = t->to_proc;$
+0911-CVE-2026-64560|kernel/time/posix-cpu-timers.c|fixed|^static struct task_struct \*timer_lock_sighand\(
+0930-CVE-2026-72322|net/ipv6/mcast.c|fixed|in6_dev_hold_safe\(idev\)
 0903-CVE-2025-38236|net/unix/af_unix.c|fixed|consume_skb\(read_skb\)
 0910-CVE-2026-43499|kernel/locking/rtmutex.c|fixed|raw_spin_lock\(&waiter_task->pi_lock\)
 0913-CVE-2024-50154|net/ipv4/inet_connection_sock.c|fixed|^static bool __inet_csk_reqsk_queue_drop\(

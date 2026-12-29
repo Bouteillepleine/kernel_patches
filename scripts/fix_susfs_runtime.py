@@ -14,7 +14,8 @@ Repairs that need the tree as SUSFS left it, for every manager:
 - folder listings are filtered by name where the inode number says nothing
 - fdinfo: a path that is too long no longer crashes, and no mount id of a hidden mount
 - sus_kstat shows the mount id the reader has, mountinfo no id of a hidden mount
-- pagemap: a sus_map mapping looks like a hole
+- pagemap and smaps_rollup: a sus_map mapping looks like a hole, also after a pause
+- a copy of an early root mount gives its mount id back
 A tree without SUSFS is left alone. A shape it does not know is an error.
 """
 import os, re, subprocess, sys
@@ -35,11 +36,20 @@ def write(p, s):
     open(p, "w", encoding="utf-8", errors="surrogateescape").write(s)
 
 
+def want(s, name, where):
+    """SUSFS is in the tree, so a missing name means it was renamed, not absent."""
+    if name not in s:
+        die("%s has no %s, check the repairs against this SUSFS" % (where, name))
+
+
+def version():
+    mk = read(C + "/Makefile")
+    return tuple(int(re.search(r"^%s *= *(\d+)" % k, mk, re.M)[1]) for k in ("VERSION", "PATCHLEVEL"))
+
+
 def show_guards():
     p = C + "/fs/proc_namespace.c"
     s = read(p)
-    if not re.search(r"^static int susfs_show_\w+\(", s, re.M):
-        return
     if "ghost_hidden_mount(" not in s:
         print("susfs_show_*: no ghost guard on this tree")
         return
@@ -63,8 +73,9 @@ def show_guards():
 def mount_ids():
     p = C + "/fs/namespace.c"
     s = read(p)
-    if "sus_mnt_id_ctr" not in s:
+    if version() < (6, 12):
         return
+    want(s, "sus_mnt_id_ctr", "fs/namespace.c")
     n, c = re.subn(r"= (?:atomic64_read\(&mnt_id_ctr\)|READ_ONCE\(mnt_id_ctr\)) \+ (atomic64_inc_return\(&sus_mnt_id_ctr\);)",
                    r"= \1", s)
     n, i = re.subn(r"(static atomic64_t sus_mnt_id_ctr = ATOMIC64_INIT\()0\);", r"\g<1>1ULL << 40);", n)
@@ -79,13 +90,26 @@ def mount_ids():
     print("hidden mounts: unique ids from a range of their own")
 
 
+def unshared_flag():
+    """A copy of a mount root unshared early takes a normal id, but kept the flag that says never free it."""
+    p = C + "/fs/namespace.c"
+    s = read(p)
+    f = "VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT"
+    want(s, f, "fs/namespace.c")
+    b = body(s, "clone_mnt", "fs/namespace.c")
+    if "mnt_flags &= ~" + f not in b:
+        a = "\tif (unlikely(is_mnt_ksu_unshared))\n\t\tmnt->mnt.mnt_flags |= " + f + ";\n"
+        s = s.replace(b, sub(b, a, "\tmnt->mnt.mnt_flags &= ~" + f + ";\n" + a, "clone_mnt()"))
+        write(p, s)
+        print("mount ids: a copy of an early root mount gives its id back")
+
+
 def unlock_watch():
-    mk = read(C + "/Makefile")
-    ver = tuple(int(re.search(r"^%s *= *(\d+)" % k, mk, re.M)[1]) for k in ("VERSION", "PATCHLEVEL"))
     p = C + "/fs/susfs.c"
     s = read(p)
-    if ver < (6, 12) or "susfs_watch_dir_data_media_0" not in s:
+    if version() < (6, 12):
         return
+    want(s, "susfs_watch_dir_data_media_0", "fs/susfs.c")
     old = ".mask = (FS_EVENT_ON_CHILD | FS_ISDIR | FS_OPEN_PERM)"
     if s.count(old) == 1:
         write(p, s.replace(old, old.replace("FS_OPEN_PERM", "FS_OPEN")))
@@ -98,8 +122,9 @@ MARK = "susfs_set_current_proc_umounted();"
 
 
 def umount_order():
-    if not KSU or "susfs_set_current_proc_umounted" not in read(C + "/include/linux/susfs.h") + read(C + "/include/linux/susfs_def.h"):
+    if not KSU:
         return
+    want(read(C + "/include/linux/susfs.h") + read(C + "/include/linux/susfs_def.h"), "susfs_set_current_proc_umounted", "include/linux/susfs*.h")
     p = KSU + "/kernel/hook/setuid_hook.c"
     s = read(p)
     m = re.search(r"^static int handle_zygote_setresuid\(.*?^}\n", s, re.S | re.M)
@@ -177,8 +202,9 @@ OPEN_ERR = "create_error ? create_error : (open_flag & O_CREAT) ? -EACCES : -ENO
 def namei():
     p = C + "/fs/namei.c"
     s = read(p)
-    if "susfs_absent_dentry(" in s or "susfs_fake_qstr_name" not in s:
+    if "susfs_absent_dentry(" in s:
         return
+    want(s, "susfs_fake_qstr_name", "fs/namei.c")
 
     b = body(s, "lookup_dcache", "fs/namei.c")
     n = sub(b, "\t\tdput(dentry);\n\t\treturn NULL;\n", "\t\tdput(dentry);\n\t\treturn susfs_absent_dentry(dir);\n", "lookup_dcache()")
@@ -232,12 +258,15 @@ def namei():
             r"\treturn \1;\n}\n", "may_create()", rx=True)
     s = s.replace(b, n)
     # "hidden/x" of a hidden file: a missing name answers ENOENT, not ENOTDIR
-    if not re.search(r"^PATCHLEVEL *= *18$", read(C + "/Makefile"), re.M):
-        b = body(s, "link_path_walk", "fs/namei.c")
-        n = sub(b, r"(if \(unlikely\(!d_can_lookup\(nd->path\.dentry\)\)\) \{\n(?:(?!^\t\t\}).)*?)(\t\t\treturn -ENOTDIR;\n)",
-                r"\1" + PATH_ON + "\t\t\tif (nd->path.dentry->d_inode &&\n\t\t\t\tsusfs_is_inode_sus_path(nd->path.dentry->d_inode))\n"
-                "\t\t\t\treturn -ENOENT;\n" + PATH_OFF + r"\2", "link_path_walk()", rx=True)
-        s = s.replace(b, n)
+    b = body(s, "link_path_walk", "fs/namei.c")
+    n = sub(b, r"(if \(unlikely\(!d_can_lookup\(nd->path\.dentry\)\)\) \{\n(?:(?!^\t\t\}).)*?)(\t\t\treturn -ENOTDIR;\n)",
+            r"\1" + PATH_ON + "\t\t\tif (nd->path.dentry->d_inode &&\n\t\t\t\tsusfs_is_inode_sus_path(nd->path.dentry->d_inode))\n"
+            "\t\t\t\treturn -ENOENT;\n" + PATH_OFF + r"\2", "link_path_walk()", rx=True)
+    s = s.replace(b, n)
+    # 6.18 walks nd->pathname, and the redirect leaves it on the name it frees
+    if re.search(r"^\tconst char \*pathname;$", s, re.M) and "= old_name;" in s:
+        s = sub(s, "\t\tnd->name = old_name;\n", "\t\tnd->name = old_name;\n\t\tnd->pathname = old_name->name;\n", "path_openat()")
+        print("open_redirect: a second try walks the asked name")
     if re.search(r"found_sus_path = true|, &susfs_fake_qstr_name, &", s):
         die("fs/namei.c still looks up the fake name")
 
@@ -256,8 +285,9 @@ def namei():
 def readdir():
     p = C + "/fs/readdir.c"
     s = read(p)
-    if "susfs_is_dirent_sus_path(" in s or "susfs_is_inode_sus_path" not in s:
+    if "susfs_is_dirent_sus_path(" in s:
         return
+    want(s, "susfs_is_inode_sus_path", "fs/readdir.c")
     s = sub(s, "extern __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode);\n",
             "extern bool susfs_is_dirent_sus_path(struct dentry *dir, const char *name, int len, u64 ino);\n", "fs/readdir.c")
     s = sub(s, "\tstruct super_block *sb;\n", "\tstruct dentry *dir;\n", "fs/readdir.c", 5)
@@ -301,8 +331,9 @@ def kstat_mnt_id():
     p = C + "/fs/stat.c"
     s = read(p)
     line = "stat->mnt_id = susfs_get_non_sus_mnt_id_from_mnt(real_mount("
-    if "STATX_SUS_KSTAT" not in s or line in s:
+    if line in s:
         return
+    want(s, "STATX_SUS_KSTAT", "fs/stat.c")
     s = sub(s, r"(\tif \(stat->result_mask & \(STATX_SUS_KSTAT_FUSE \| STATX_SUS_KSTAT\)\) \{\n\t\tstat->result_mask &= [^\n]*\n)"
                r"(?=(?:(?!^\}).)*?real_mount\((path(?:\.|->)mnt)\)->mnt_id;)",
             r"\1\t\t" + line + r"\2));\n", "the sus_kstat branch of statx()", rx=True)
@@ -316,7 +347,8 @@ def kstat_mnt_id():
 def mountinfo():
     p = C + "/fs/proc_namespace.c"
     s = read(p)
-    if "susfs_show_mountinfo(" in s and "susfs_get_non_sus_mnt_id_from_mnt(r->mnt_parent)" not in s:
+    want(s, "susfs_show_mountinfo(", "fs/proc_namespace.c")
+    if "susfs_get_non_sus_mnt_id_from_mnt(r->mnt_parent)" not in s:
         b = body(s, "susfs_show_mountinfo", "fs/proc_namespace.c")
         n = sub(b, "r->mnt_id, r->mnt_parent->mnt_id,", "r->mnt_id, susfs_get_non_sus_mnt_id_from_mnt(r->mnt_parent),", "susfs_show_mountinfo()")
         n = sub(n, "\tif (IS_MNT_SHARED(r))\n", "\tif (IS_MNT_SHARED(r) && r->mnt_group_id < DEFAULT_KSU_MNT_GROUP_ID)\n", "susfs_show_mountinfo()")
@@ -327,7 +359,10 @@ def mountinfo():
         print("mountinfo: no ids of hidden mounts")
     p = C + "/fs/namespace.c"
     s = read(p)
-    if "susfs_get_non_sus_mnt_id_unique_from_mnt(struct mount" in s and not re.search(r"statmount_mnt_basic\([^{]*\{(?:(?!^\}).)*susfs_", s, re.S | re.M):
+    if version() < (6, 12):
+        return
+    want(s, "susfs_get_non_sus_mnt_id_unique_from_mnt(struct mount", "fs/namespace.c")
+    if not re.search(r"statmount_mnt_basic\([^{]*\{(?:(?!^\}).)*susfs_", s, re.S | re.M):
         b = body(s, "statmount_mnt_basic", "fs/namespace.c")
         n = sub(b, "->mnt_master->mnt_group_id : 0;\n}\n", """->mnt_master->mnt_group_id : 0;
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
@@ -352,8 +387,7 @@ def mountinfo():
 def pagemap():
     p = C + "/fs/proc/task_mmu.c"
     s = read(p)
-    if "SUSFS_IS_INODE_SUS_MAP" not in s:
-        return
+    want(s, "SUSFS_IS_INODE_SUS_MAP", "fs/proc/task_mmu.c")
     b = body(s, "pagemap_pmd_range", "fs/proc/task_mmu.c")
     if "SUSFS_IS_INODE_SUS_MAP" not in b:
         skip = ("#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\tif (%s->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(%s->vm_file)))\n"
@@ -385,16 +419,34 @@ def pagemap():
         print("pagemap: a sus_map mapping looks like a hole")
 
 
+def rollup():
+    """After a pause of the lock, 6.6 and 6.12 count the next mapping without asking."""
+    p = C + "/fs/proc/task_mmu.c"
+    s = read(p)
+    b = body(s, "show_smaps_rollup", "fs/proc/task_mmu.c")
+    a = "\t\t\t/* Case 1 and 2 above */\n\t\t\tif (vma->vm_start >= last_vma_end) {\n"
+    n = ("#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n"
+         "\t\t\t\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n\t\t\t\t\tcontinue;\n"
+         "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP\n")
+    if a in b and a + n not in b:
+        write(p, s.replace(b, sub(b, a, a + n, "show_smaps_rollup()")))
+        print("smaps_rollup: a sus_map mapping stays out after a pause")
 
+
+if not read(C + "/fs/susfs.c"):
+    print("no SUSFS in this tree")
+    sys.exit(0)
+want(read(C + "/fs/susfs.c"), "susfs_is_inode_sus_path", "fs/susfs.c")
 show_guards()
 mount_ids()
+unshared_flag()
 unlock_watch()
 umount_order()
-if "susfs_is_inode_sus_path" in read(C + "/fs/susfs.c"):
-    marks()
-    namei()
-    readdir()
-    fdinfo()
-    kstat_mnt_id()
-    mountinfo()
-    pagemap()
+marks()
+namei()
+readdir()
+fdinfo()
+kstat_mnt_id()
+mountinfo()
+pagemap()
+rollup()

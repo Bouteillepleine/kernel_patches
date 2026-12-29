@@ -1,11 +1,16 @@
 # patch|file|kind|value -- consulted only when no variant applies; minsub: n/a if SUBLEVEL < value
+0038-CVE-2026-23394|net/unix/garbage.c|fixed|^void unix_peek_fpl\(
+0910-CVE-2026-98260|fs/exec.c|fixed|^static void posixtimer_exec\(
+0911-CVE-2026-64109|net/unix/af_unix.c|fixed|struct sk_buff \*last, bool freezable\)$
+0923-CVE-2026-43503|net/core/gro.c|fixed|skb_shinfo\(p\)->flags \|= skb_shinfo\(skb\)->flags & SKBFL_SHARED_FRAG;
+0935-CVE-2026-72322|net/ipv6/mcast.c|fixed|in6_dev_hold_safe\(idev\)
 0903-CVE-2025-38236|net/unix/af_unix.c|fixed|consume_skb\(read_skb\)
 0917-CVE-2026-99491|drivers/hid/wacom_wac.c|fixed|wacom_report_touch_mute\(
 0918-CVE-2026-99490|drivers/hid/wacom_wac.c|fixed|pen = rcu_dereference\(wacom->shared->pen\)
 0026-CVE-2026-53163|kernel/locking/rtmutex.c|fixed|never enqueued
 0923-CVE-2026-43503|net/ipv4/udp_offload.c|fixed|SKBFL_SHARED_FRAG
 0928-CVE-2026-46242|fs/eventpoll.c|fixed|^\tfile = epi_fget\(epi\);$
-0929-CVE-2026-58828|drivers/dma-buf/dma-buf.c|fixed|compute_dmabuf_info\(
+0929-CVE-2026-58828|fs/proc/base.c|fixed|get_task_dmabuf_info\(
 0929-CVE-2026-58828|drivers/dma-buf/dma-buf.c|requires|task_dma_buf_info
 0934-CVE-2026-143222|net/unix/garbage.c|requires|^void unix_peek_fpl\(
 0013-CVE-2025-40214|net/unix/garbage.c|fixed|unix_vertex_max_scc_index < vertex->scc_index

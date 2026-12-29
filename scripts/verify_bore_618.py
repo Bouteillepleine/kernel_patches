@@ -39,6 +39,8 @@ SITES = [
     ("kernel/sched/core.c",      "load_weight_of_prio_bore(prio, &lw);",     ["set_load_weight"]),
     ("kernel/sched/fair.c",      "place_entity(cfs_rq, se, flags);",         ["requeue_delayed_entity", "enqueue_entity"]),
     ("kernel/futex/waitwake.c",  "bctx->futex_waiting = true;",              ["futex_do_wait"]),
+    ("kernel/sched/fair.c",      "set_load_weight(p, true);",                ["switched_to_fair"]),
+    ("kernel/futex/waitwake.c",  "bctx->futex_waiting = false;",             ["futex_do_wait"]),
 ]
 
 CODE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.S)

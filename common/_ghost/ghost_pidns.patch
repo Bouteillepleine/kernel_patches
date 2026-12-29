@@ -40,7 +40,7 @@
 +#include <linux/version.h>
  #include <linux/ptrace.h>
  #include <linux/namei.h>
-@@ -40,6 +41,26 @@
+@@ -40,6 +41,52 @@
  #endif
  };
  
@@ -64,10 +64,36 @@
 +	return false;
 +}
 +
++/* A cached entry asks who looks, too. */
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
++static int proc_ns_revalidate(struct inode *dir, const struct qstr *name,
++			      struct dentry *dentry, unsigned int flags)
++#else
++static int proc_ns_revalidate(struct dentry *dentry, unsigned int flags)
++#endif
++{
++	struct inode *inode = d_inode_rcu(dentry);
++
++	if (inode && proc_ns_hidden(PROC_I(inode)->ns_ops))
++		return 0;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
++	return pid_dentry_operations.d_revalidate(dir, name, dentry, flags);
++#else
++	return pid_dentry_operations.d_revalidate(dentry, flags);
++#endif
++}
++
++static const struct dentry_operations proc_ns_dentry_operations = {
++	.d_revalidate	= proc_ns_revalidate,
++	.d_delete	= pid_delete_dentry,
++};
++/* proc_ns_instantiate() below sets these on every kernel version */
++#define pid_dentry_operations proc_ns_dentry_operations
++
  static const char *proc_ns_get_link(struct dentry *dentry,
  				    struct inode *inode,
  				    struct delayed_call *done)
-@@ -131,7 +152,8 @@ static int proc_ns_dir_readdir(struct fi
+@@ -131,7 +178,8 @@ static int proc_ns_dir_readdir(struct fi
  	last = &ns_entries[ARRAY_SIZE(ns_entries) - 1];
  	while (entry <= last) {
  		const struct proc_ns_operations *ops = *entry;
@@ -77,7 +103,7 @@
  				     proc_ns_instantiate, task, ops))
  			break;
  		ctx->pos++;
-@@ -166,7 +188,7 @@ static struct dentry *proc_ns_dir_lookup
+@@ -166,7 +214,7 @@ static struct dentry *proc_ns_dir_lookup
  		if (!memcmp(dentry->d_name.name, (*entry)->name, len))
  			break;
  	}

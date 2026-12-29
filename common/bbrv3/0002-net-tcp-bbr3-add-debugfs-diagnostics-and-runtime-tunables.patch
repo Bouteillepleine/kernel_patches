@@ -227,7 +227,7 @@ index b65a91f..256e6ef 100644
  
  /* Exit STARTUP if number of round trips with ECN mark rate above ecn_thresh
   * meets this count.
-@@ -2035,6 +2091,84 @@ out:
+@@ -2035,6 +2091,91 @@ out:
  
  static struct kmem_cache *bbr3_cache __read_mostly;
  
@@ -269,17 +269,23 @@ index b65a91f..256e6ef 100644
 +				continue;	/* skip timewait/request socks */
 +			if (!net_eq(sock_net(sk), current->nsproxy->net_ns))
 +				continue;	/* other netns: not ours to report */
-+			if (!spin_trylock_bh(&sk->sk_lock.slock))
++			if (!refcount_inc_not_zero(&sk->sk_refcnt))
++				continue;	/* being freed or reused */
++			if (!spin_trylock_bh(&sk->sk_lock.slock)) {
++				sock_put(sk);
 +				continue;	/* contended: skip, don't block */
++			}
 +			/* A process owner may be inside .release freeing the
 +			 * bbr3 ctx; only read when nobody owns the socket. */
 +			if (sock_owned_by_user(sk)) {
 +				spin_unlock_bh(&sk->sk_lock.slock);
++				sock_put(sk);
 +				continue;
 +			}
 +			bbr = bbr3_ctx_if_active(sk);
 +			if (!bbr || !bbr->initialized) {
 +				spin_unlock_bh(&sk->sk_lock.slock);
++				sock_put(sk);
 +				continue;
 +			}
 +			sport = ntohs(inet_sk(sk)->inet_sport);
@@ -296,6 +302,7 @@ index b65a91f..256e6ef 100644
 +			cwnd_gain = bbr->cwnd_gain;
 +			full_bw_reached = bbr->full_bw_reached;
 +			spin_unlock_bh(&sk->sk_lock.slock);
++			sock_put(sk);
 +
 +			seq_printf(m, "%u %u %u %u %u %u %u %u %u %u %u %u %u\n",
 +				   sport, dport, mode, bw_hi0, bw_hi1, bw_lo,
@@ -312,7 +319,7 @@ index b65a91f..256e6ef 100644
  static void bbr3_init(struct sock *sk)
  {
  	struct tcp_sock *tp = tcp_sk(sk);
-@@ -2354,18 +2486,33 @@ static int __init bbr3_register(void)
+@@ -2354,18 +2493,33 @@ static int __init bbr3_register(void)
  {
  	int ret;
  

@@ -1,9 +1,36 @@
-Subject: ashmem: empty pin range and LRU count overflow
+Subject: ashmem: LRU page count must not overflow
 ---
+diff --git a/drivers/staging/android/ashmem.rs b/drivers/staging/android/ashmem.rs
+--- a/drivers/staging/android/ashmem.rs
++++ b/drivers/staging/android/ashmem.rs
+@@ -49,7 +49,7 @@
+ mod ashmem_shrinker;
+ 
+ mod ashmem_range;
+-use ashmem_range::{Area, AshmemGuard, NewRange, ASHMEM_MUTEX, LRU_COUNT};
++use ashmem_range::{Area, AshmemGuard, NewRange, ASHMEM_MUTEX};
+ 
+ mod shmem;
+ use shmem::ShmemFile;
+@@ -485,10 +493,11 @@
+             return Err(EPERM);
+         }
+         let mut guard = AshmemGuard(ASHMEM_MUTEX.lock());
+-        let total_num_pages = LRU_COUNT.load(Ordering::Relaxed);
+-        let _num_freed = guard.free_lru(usize::MAX);
++        let total_num_pages = guard.lru_count();
++        let _num_freed = guard.free_lru(None);
+         // ASHMEM_PURGE_ALL_CACHES returns the total number of pages even if we stopped early.
+-        Ok(isize::try_from(total_num_pages).unwrap_or(isize::MAX))
++        // Cap at `c_int::MAX` since `vfs_ioctl` truncates the return value to `c_int`.
++        Ok(u128::min(total_num_pages, c_int::MAX as u128) as isize)
+     }
+ }
+ 
 diff --git a/drivers/staging/android/ashmem_range.rs b/drivers/staging/android/ashmem_range.rs
 --- a/drivers/staging/android/ashmem_range.rs
 +++ b/drivers/staging/android/ashmem_range.rs
-@@ -25,11 +25,13 @@ use kernel::{
+@@ -25,11 +25,13 @@
      sync::{GlobalGuard, GlobalLockedBy, UniqueArc},
  };
  
@@ -19,7 +46,7 @@ diff --git a/drivers/staging/android/ashmem_range.rs b/drivers/staging/android/a
  }
  
  /// Represents ownership of the `ASHMEM_MUTEX` lock.
-@@ -51,6 +53,25 @@ impl core::ops::DerefMut for AshmemGuard
+@@ -51,6 +53,25 @@
  }
  
  impl AshmemGuard {
@@ -45,7 +72,7 @@ diff --git a/drivers/staging/android/ashmem_range.rs b/drivers/staging/android/a
      fn shrink_range(&mut self, range: &Range, pgstart: usize, pgend: usize) {
          let old_size = range.size(self);
          {
-@@ -62,19 +83,16 @@ impl AshmemGuard {
+@@ -62,19 +83,16 @@
  
          // Only change the counter if the range is on the lru list.
          if !range.purged(self) {
@@ -69,7 +96,7 @@ diff --git a/drivers/staging/android/ashmem_range.rs b/drivers/staging/android/a
              self.lru_list.push_front(range);
          }
      }
-@@ -86,9 +104,7 @@ impl AshmemGuard {
+@@ -86,9 +104,7 @@
  
          // Only decrement lru_count if the range was actually in the list.
          if ret.is_some() {
@@ -80,7 +107,7 @@ diff --git a/drivers/staging/android/ashmem_range.rs b/drivers/staging/android/a
          }
  
          ret
-@@ -100,6 +116,7 @@ kernel::sync::global_lock! {
+@@ -100,6 +116,7 @@
      // there are no calls to `lock` before `init` is called.
      pub(crate) unsafe(uninit) static ASHMEM_MUTEX: Mutex<AshmemLru> = AshmemLru {
          lru_list: List::new(),
@@ -88,7 +115,7 @@ diff --git a/drivers/staging/android/ashmem_range.rs b/drivers/staging/android/a
      };
  }
  
-@@ -390,14 +407,16 @@ impl<'a> NewRange<'a> {
+@@ -390,14 +407,16 @@
  }
  
  impl AshmemGuard {
@@ -109,7 +136,7 @@ diff --git a/drivers/staging/android/ashmem_range.rs b/drivers/staging/android/a
  
              // C ashmem releases the mutex and uses a different mechanism to ensure mutual
              // exclusion with `pin_unpin` operations, but we only hold `ASHMEM_MUTEX` here and in
-@@ -405,8 +424,10 @@ impl AshmemGuard {
+@@ -405,8 +424,10 @@
              // all of the other ashmem operations.
              range.file.punch_hole(start, end - start);
  
@@ -122,7 +149,7 @@ diff --git a/drivers/staging/android/ashmem_range.rs b/drivers/staging/android/a
              }
  
              if super::shrinker_should_stop() {
-@@ -422,7 +443,7 @@ impl Shrinker for super::AshmemModule {
+@@ -422,7 +443,7 @@
      type Ptr = ();
  
      fn count_objects(_: (), _sc: ShrinkControl<'_>) -> CountObjects {
@@ -131,7 +158,7 @@ diff --git a/drivers/staging/android/ashmem_range.rs b/drivers/staging/android/a
          if count == 0 {
              CountObjects::EMPTY
          } else {
-@@ -430,7 +451,7 @@ impl Shrinker for super::AshmemModule {
+@@ -430,7 +451,7 @@
          }
      }
  
@@ -140,7 +167,7 @@ diff --git a/drivers/staging/android/ashmem_range.rs b/drivers/staging/android/a
          if !sc.reclaim_fs_allowed() {
              return ScanObjects::STOP;
          }
-@@ -440,7 +461,14 @@ impl Shrinker for super::AshmemModule {
+@@ -440,7 +461,14 @@
          };
          let mut guard = AshmemGuard(guard);
  
@@ -156,70 +183,10 @@ diff --git a/drivers/staging/android/ashmem_range.rs b/drivers/staging/android/a
          ScanObjects::from_count(num_freed)
      }
  }
-diff --git a/drivers/staging/android/ashmem_rust.rs b/drivers/staging/android/ashmem_rust.rs
---- a/drivers/staging/android/ashmem_rust.rs
-+++ b/drivers/staging/android/ashmem_rust.rs
-@@ -47,7 +47,7 @@ const PROT_MASK: usize = PROT_EXEC | PRO
- mod ashmem_shrinker;
- 
- mod ashmem_range;
--use ashmem_range::{Area, AshmemGuard, NewRange, ASHMEM_MUTEX, LRU_COUNT};
-+use ashmem_range::{Area, AshmemGuard, NewRange, ASHMEM_MUTEX};
- 
- mod shmem;
- use shmem::ShmemFile;
-@@ -423,9 +423,12 @@ impl Ashmem {
-             None => return Err(EINVAL),
-         };
- 
-+        let max_size = page_align(asma.size);
-+        let remaining = max_size.checked_sub(offset).ok_or(EINVAL)?;
-+
-         // Per custom, you can pass zero for len to mean "everything onward".
-         let len = if cmd_len == 0 {
--            page_align(asma.size) - offset
-+            remaining
-         } else {
-             cmd_len
-         };
-@@ -434,9 +437,17 @@ impl Ashmem {
-             return Err(EINVAL);
-         }
-         let len_plus_offset = offset.checked_add(len).ok_or(EINVAL)?;
--        if page_align(asma.size) < len_plus_offset {
-+        if max_size < len_plus_offset {
-             return Err(EINVAL);
-         }
-+        if len == 0 {
-+            return match cmd {
-+                ASHMEM_PIN => Ok(bindings::ASHMEM_NOT_PURGED as isize),
-+                ASHMEM_UNPIN => Ok(0),
-+                ASHMEM_GET_PIN_STATUS => Ok(bindings::ASHMEM_IS_PINNED as isize),
-+                _ => unreachable!(),
-+            };
-+        }
- 
-         let pgstart = offset / PAGE_SIZE;
-         let pgend = pgstart + (len / PAGE_SIZE) - 1;
-@@ -472,10 +483,11 @@ impl Ashmem {
-             return Err(EPERM);
-         }
-         let mut guard = AshmemGuard(ASHMEM_MUTEX.lock());
--        let total_num_pages = LRU_COUNT.load(Ordering::Relaxed);
--        let _num_freed = guard.free_lru(usize::MAX);
-+        let total_num_pages = guard.lru_count();
-+        let _num_freed = guard.free_lru(None);
-         // ASHMEM_PURGE_ALL_CACHES returns the total number of pages even if we stopped early.
--        Ok(isize::try_from(total_num_pages).unwrap_or(isize::MAX))
-+        // Cap at `c_int::MAX` since `vfs_ioctl` truncates the return value to `c_int`.
-+        Ok(u128::min(total_num_pages, c_int::MAX as u128) as isize)
-     }
- }
- 
 diff --git a/drivers/staging/android/ashmem_shrinker.rs b/drivers/staging/android/ashmem_shrinker.rs
 --- a/drivers/staging/android/ashmem_shrinker.rs
 +++ b/drivers/staging/android/ashmem_shrinker.rs
-@@ -203,8 +203,10 @@ impl CountObjects {
+@@ -203,8 +203,10 @@
  
      /// The maximum possible number of freeable objects.
      pub const MAX: Self = Self {
@@ -232,7 +199,7 @@ diff --git a/drivers/staging/android/ashmem_shrinker.rs b/drivers/staging/androi
      };
  
      /// Creates a new `CountObjects` with the given value.
-@@ -302,6 +304,7 @@ impl<'a> ShrinkControl<'a> {
+@@ -302,6 +304,7 @@
  
      /// The callback should set this value to the number of objects inspected by the shrinker.
      pub fn set_nr_scanned(&mut self, val: usize) {

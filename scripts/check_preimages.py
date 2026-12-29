@@ -34,6 +34,7 @@ Exit 1 if any hunk's pre-image occurs more than once in any tree.
 """
 import argparse
 import os
+import re
 import sys
 
 VERSIONS = ["5.10", "5.15", "6.1", "6.6", "6.12", "6.18"]
@@ -46,7 +47,7 @@ def hunks(path, want_added=False):
     diff's leading marker column stripped -- i.e. exactly the bytes `patch` has
     to find in the target file.
 
-    With want_added=True, yields (target, preimage, added_text) instead.
+    With want_added=True, yields (target, preimage, postimage) instead.
     """
     with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
         lines = f.read().replace("\r\n", "\n").split("\n")
@@ -54,6 +55,7 @@ def hunks(path, want_added=False):
         lines.pop()  # trailing-newline artefact, not a blank context line
 
     target, cur, add = None, None, None
+    old = new = 0  # lines the hunk header still promises
 
     def emit():
         if want_added:
@@ -61,29 +63,33 @@ def hunks(path, want_added=False):
         return (target, "".join(cur))
 
     for ln in lines:
-        if ln.startswith("--- a/"):
-            if cur is not None:
-                yield emit()
-                cur = add = None
-            target = ln[6:].strip()
-        elif ln.startswith("+++ "):
-            continue
-        elif ln.startswith("@@"):
-            if cur is not None:
-                yield emit()
+        if cur is not None and old <= 0 and new <= 0:
+            # Complete: a mail trailer or "--- /dev/null" is no removed line.
+            yield emit()
+            cur = add = None
+        if cur is None and ln.startswith("--- "):
+            target = ln[6:].strip() if ln.startswith("--- a/") else None
+        elif cur is None and ln.startswith("@@"):
+            m = re.match(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@", ln)
+            if not m:
+                sys.exit(f"::error::{path}: unreadable hunk header: {ln}")
+            old, new = (1 if g is None else int(g) for g in m.groups())
             cur, add = [], []
         elif cur is not None:
-            if ln.startswith((" ", "-")):
-                cur.append(ln[1:] + "\n")
-            elif ln.startswith("+"):
+            if ln.startswith("+"):
                 add.append(ln[1:] + "\n")
-            elif ln == "":
-                # A context line that is genuinely blank; some editors drop the
-                # leading space. Treat it as context rather than as the end.
-                cur.append("\n")
-            else:
-                yield emit()
-                cur = add = None
+                new -= 1
+            elif ln.startswith("-"):
+                cur.append(ln[1:] + "\n")
+                old -= 1
+            elif ln.startswith(" ") or ln == "":
+                # Some editors drop the leading space of a blank context line.
+                cur.append(ln[1:] + "\n")
+                add.append(ln[1:] + "\n")
+                old -= 1
+                new -= 1
+            elif not ln.startswith("\\"):
+                sys.exit(f"::error::{path}: hunk shorter than its header at: {ln}")
     if cur is not None:
         yield emit()
 
@@ -97,7 +103,7 @@ def main():
     ap.add_argument("patches", nargs="+")
     args = ap.parse_args()
 
-    bad = 0
+    bad = seen_any = 0
     for patch in args.patches:
         name = os.path.basename(patch)
         hs = list(hunks(patch, want_added=True))
@@ -116,9 +122,10 @@ def main():
                 if not os.path.exists(src):
                     continue
                 body = open(src, encoding="utf-8", errors="surrogateescape").read()
-                counts.append((v, body.count(pre)))
+                counts.append((v, len(re.findall("^(?=%s)" % re.escape(pre), body, re.M))))
             if not counts:
                 continue
+            seen_any = 1
             amb = [(v, c) for v, c in counts if c > 1]
             if not amb:
                 if not args.quiet:
@@ -160,6 +167,9 @@ def main():
                   f"until it is unique, or -- if the sites really are "
                   f"interchangeable -- give every one of them an identical hunk.")
             bad = 1
+    if not seen_any:
+        print("::error::no patch touches a file under %s, nothing was checked" % args.trees)
+        return 1
     if bad:
         print("::error::at least one hunk has an ambiguous pre-image", file=sys.stderr)
     return bad

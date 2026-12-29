@@ -124,7 +124,7 @@ index 7647ed5c7..74ff5db8b 100644
  #define TCP_CONG_NO_FALLBACK_RFC3168	BIT(4)
 +/* Wants notification of CE events (CA_EVENT_ECN_IS_CE, CA_EVENT_ECN_NO_CE). */
 +#define TCP_CONG_WANTS_CE_EVENTS	BIT(5)
-+/* BBRv3-private: CC stores a struct bbr3 * in icsk_ca_priv slot 0 and
++/* BBRv3-private: CC stores a struct bbr3 * in icsk_ca_priv slot 12 and
 + * provides a per-skb loss hook. Reserved for BBRv3 only (see bbr3_ctx_if_active). */
 +#define TCP_CONG_HAS_LOSS_HOOK		BIT(6)
 +/* CC wants fast ACKs regardless of pingpong (BBRv3). */
@@ -268,7 +268,7 @@ index 7647ed5c7..74ff5db8b 100644
 +
 +	if (icsk->icsk_ca_ops &&
 +	    (icsk->icsk_ca_ops->flags & TCP_CONG_HAS_LOSS_HOOK))
-+		return *(struct bbr3 **)inet_csk_ca(sk);
++		return *((struct bbr3 **)inet_csk_ca(sk) + 12);
 +	return NULL;
 +}
 +
@@ -393,7 +393,7 @@ new file mode 100644
 index 000000000..67564e908
 --- /dev/null
 +++ b/net/ipv4/tcp_bbr3.c
-@@ -0,0 +1,2388 @@
+@@ -0,0 +1,2391 @@
 +/* BBR (Bottleneck Bandwidth and RTT) congestion control
 + *
 + * BBR is a model-based congestion control algorithm that aims for low queues,
@@ -681,14 +681,14 @@ index 000000000..67564e908
 +static void bbr3_skb_marked_lost(struct sock *sk, const struct sk_buff *skb);
 +
 +/*
-+ * Return the BBRv3 context from slot 0 of icsk_ca_priv. May be NULL before
++ * Return the BBRv3 context from slot 12 of icsk_ca_priv. May be NULL before
 + * bbr3_init() or after a failed allocation; top-level CC callbacks rely on the
 + * non-NULL + ->initialized invariant, other callers must NULL-check (see
 + * bbr3_ctx_if_active()).
 + */
 +static inline struct bbr3 *bbr3_get_priv(const struct sock *sk)
 +{
-+	return *(struct bbr3 **)inet_csk_ca(sk);
++	return *((struct bbr3 **)inet_csk_ca(sk) + 12);
 +}
 +
 +/* This connection can use ECN if both endpoints have signaled ECN support in
@@ -2388,12 +2388,15 @@ index 000000000..67564e908
 +		 * (rare, GFP_ATOMIC). Behave as Reno rather than leaving the
 +		 * flow with a frozen cwnd: real slow start / congestion
 +		 * avoidance, and the ssthresh/undo callbacks below fall back
-+		 * to their Reno counterparts for loss reaction. (PRR is not
-+		 * applied since .cong_control bypasses it — acceptable for
-+		 * this degraded path.) tcp_reno_* are exported, so this also
-+		 * works for CONFIG_TCP_CONG_BBR3=m.
++		 * to their Reno counterparts for loss reaction. PRR does not run
++		 * for a .cong_control module, so after a loss cwnd goes straight
++		 * to ssthresh. tcp_reno_* are exported, so this also works for
++		 * CONFIG_TCP_CONG_BBR3=m.
 +		 */
-+		tcp_reno_cong_avoid(sk, ack, rs->acked_sacked);
++		if (tcp_in_cwnd_reduction(sk))
++			tcp_snd_cwnd_set(tp, min(tcp_snd_cwnd(tp), tp->snd_ssthresh));
++		else
++			tcp_reno_cong_avoid(sk, ack, rs->acked_sacked);
 +		return;
 +	}
 +
@@ -2434,11 +2437,11 @@ index 000000000..67564e908
 +static void bbr3_init(struct sock *sk)
 +{
 +	struct tcp_sock *tp = tcp_sk(sk);
-+	struct bbr3 **bbr3_ptr = (struct bbr3 **)inet_csk_ca(sk);
++	struct bbr3 **bbr3_ptr = (struct bbr3 **)inet_csk_ca(sk) + 12;
 +	struct bbr3 *bbr;
 +
-+	/* Slot 0 of icsk_ca_priv (u64 array) carries the bbr3 pointer. */
-+	BUILD_BUG_ON(sizeof(struct bbr3 *) > ICSK_CA_PRIV_SIZE);
++	/* Slot 12: bbr's lockless get_info shows slot 0 to apps. */
++	BUILD_BUG_ON(13 * sizeof(struct bbr3 *) > ICSK_CA_PRIV_SIZE);
 +
 +	*bbr3_ptr = NULL;
 +
@@ -2533,7 +2536,7 @@ index 000000000..67564e908
 +
 +static void bbr3_release(struct sock *sk)
 +{
-+	struct bbr3 **bbr3_ptr = (struct bbr3 **)inet_csk_ca(sk);
++	struct bbr3 **bbr3_ptr = (struct bbr3 **)inet_csk_ca(sk) + 12;
 +	struct tcp_sock *tp = tcp_sk(sk);
 +	struct bbr3 *bbr = *bbr3_ptr;
 +
@@ -2824,7 +2827,7 @@ index 54fff9261..4671b2a84 100644
 +	if (ca_ops && (ca_ops->flags & TCP_CONG_HAS_LOSS_HOOK)) {
 +		void (*hook)(struct sock *, const struct sk_buff *);
 +
-+		bbr3 = *(struct bbr3 **)inet_csk_ca(sk);
++		bbr3 = *((struct bbr3 **)inet_csk_ca(sk) + 12);
 +		hook = bbr3 ? READ_ONCE(bbr3->skb_marked_lost) : NULL;
 +		if (hook)
 +			hook(sk, skb);
@@ -3080,7 +3083,16 @@ index a8f6d9d06..f1b7e14e4 100644
  						     scb->tx.first_tx_mstamp);
  
  	}
-@@ -144,6 +176,12 @@ void tcp_rate_gen(struct sock *sk, u32 delivered, u32 lost,
+@@ -141,9 +173,21 @@ void tcp_rate_gen(struct sock *sk, u32 delivered, u32 lost,
+ 	if (!rs->prior_mstamp || is_sack_reneg) {
+ 		rs->delivered = -1;
+ 		rs->interval_us = -1;
++		{
++			struct bbr3 *b = bbr3_ctx_if_active(sk);
++
++			if (b)
++				b->bbr_lost = 0;
++		}
  		return;
  	}
  	rs->delivered   = tp->delivered - rs->prior_delivered;

@@ -34,6 +34,7 @@ SITES = [
     ("kernel/sched/fair.c",      "restart_burst_rescale_deadline_bore(curr);", ["yield_task_fair"]),
     ("kernel/sched/fair.c",      "reweight_task(p, p->static_prio - MAX_RT_PRIO);", ["switched_to_fair"]),
     ("kernel/futex/waitwake.c",  "current->rt.bore_ms.futex_waiting = true;", ["futex_wait_queue"]),
+    ("kernel/futex/waitwake.c",  "current->rt.bore_ms.futex_waiting = false;", ["futex_wait_queue"]),
 ]
 
 CODE = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', re.S)

@@ -250,7 +250,7 @@ ksu_seqno_form() { # ksu_seqno_form <rules.c>
     local f="$1" n
     [ -f "$f" ] || { echo missing; return 0; }
     if grep -qF 'reset_avc_cache(u32 seqno)' "$f"; then
-        n="$(grep -cF 'latest_granting = old_pol->latest_granting + 1' "$f")"
+        n="$(grep -cF 'latest_granting = old_pol->latest_granting + 1' "$f" || true)"
         if [ "$n" = 2 ]; then echo upstream; else echo "split:$n"; fi
         return 0
     fi
@@ -679,7 +679,8 @@ verify_selinuxfs_poison() {
 
 verify_hook() {
     local d="$COMMON_KERNEL_FOLDER"
-    has "$d/security/selinux/selinuxfs.c" 'sel_hidden_bytes' "_hook: selinuxfs.c reply filter missing"
+    infn "$d/security/selinux/selinuxfs.c" '^static ssize_t selinux_transaction_write' 'sel_hidden_bytes(' \
+        "_hook: selinuxfs.c reply filter missing"
     # Runs before the setprocattr branches below, not inside them: those return
     # early on a tree where SUSFS reduced selinux_hide.c to a shell, and these
     # write handlers are a separate entry point that is still standing when they
@@ -932,8 +933,8 @@ verify_hook() {
     # bare `return error;`. Assert the shape that is THERE, which is what
     # verify_hook_probe_susfs() already does for susfs's single-parse copy; running
     # the two-arm pair against it would red-line a correctly patched tree.
-    case "$(ksu_setprocattr_body "$hide")" in
-    *"error == -EAGAIN"*)
+    case "$(ksu_setprocattr_form "$hide")" in
+    live | base)
         awk_probe_failure_arm "$hide" ||
             die "_hook: the timing probe is only on the else arm of the setprocattr hook. Whatever upstream's condition is now, the newline-prefixed payload reaches the parse and dies in it early while the well-formed one pays for the live type and range lookup -- and nothing charges that back. That is 'Positive A-B timing asymmetry', i.e. a DANGER SELinux card, on any core slow enough to resolve 52ns."
         awk_abort_creds_arm "$hide" ||
@@ -963,9 +964,12 @@ verify_pathhide() {
     infn "$d/fs/proc/task_mmu.c" '^void task_mem' 'pathhide_hidden_vm_pages'         "_pathhide: the VmSize/VmPeak deduction is not inside task_mem() -- summing the visible maps ranges against VmSize is exact arithmetic, which is what makes it worth closing while RSS is deliberately left alone"
     infn "$d/fs/proc/task_mmu.c" '^unsigned long task_statm' 'pathhide_hidden_vm_pages'         "_pathhide: the statm size deduction is not inside task_statm()"
     local f
-    for f in show_map show_smap show_smaps_rollup show_numa_map pagemap_pmd_range; do
+    for f in show_map show_smap show_numa_map pagemap_pmd_range; do
         calls "$d/fs/proc/task_mmu.c" "$f" pathhide_match_file 1
     done
+    # 6.6 and 6.12 count the next mapping in a second place after a pause of the lock
+    f="$(grep -c 'Case 1 and 2 above' "$d/fs/proc/task_mmu.c" || true)"
+    calls "$d/fs/proc/task_mmu.c" show_smaps_rollup pathhide_match_file "$((1 + f))"
     calls "$d/fs/proc/task_mmu.c" task_mem pathhide_hidden_vm_pages 1
     calls "$d/fs/proc/task_mmu.c" task_statm pathhide_hidden_vm_pages 1
     calls "$d/fs/proc/task_mmu.c" task_vsize pathhide_hidden_vm_pages 1
@@ -1040,7 +1044,7 @@ verify_ghost() {
     [ -f "$d/fs/proc/ghost.c" ] || die "_ghost: fs/proc/ghost.c missing"
     [ -f "$d/fs/proc/ghost.h" ] || die "_ghost: fs/proc/ghost.h missing"
     objy "$d/fs/proc/Makefile" 'ghost.o' "_ghost"
-    for f in path_lookupat path_parentat filename_create; do
+    for f in link_path_walk path_lookupat path_parentat filename_create; do
         calls "$d/fs/namei.c" "$f" ghost_hidden_path 1
     done
     # The old name, then the new one; 6.18 checks the new name per flag.
@@ -1103,9 +1107,10 @@ verify_ghost() {
     infn "$d/fs/namei.c" '^int do_renameat2' 'struct path gpath = { .mnt = old_path.mnt, .dentry = old_dentry }'         "_ghost: the rename(2) source guard is not inside do_renameat2() -- a hidden source renames like any other file, which both answers where an absent one says ENOENT and moves the object out of the path that hides it"
     infn "$d/fs/namei.c" '^int do_renameat2' 'struct path gnew = { .mnt = new_path.mnt' \
         "_ghost: the rename(2) target guard is not inside do_renameat2() -- RENAME_NOREPLACE and RENAME_EXCHANGE onto a hidden name answer EEXIST and EACCES where an absent one answers EACCES and ENOENT"
-    if awk '/^int do_renameat2/,/^}/' "$d/fs/namei.c" | grep -q 'err2'; then
-        die "_ghost: the create guard landed in do_renameat2, not filename_create. The rename guard belongs there; the err2/-EACCES one does not."
-    fi
+    seg="$(awk '/^int do_renameat2/,/^}/' "$d/fs/namei.c")"
+    case "$seg" in
+    *err2*) die "_ghost: the create guard landed in do_renameat2, not filename_create. The rename guard belongs there; the err2/-EACCES one does not." ;;
+    esac
     # (There is deliberately no "must NOT be in path_parentat" check any more.
     # There used to be: the first fix for the ambiguous pre-image pinned the
     # guard to path_lookupat() and asserted it was nowhere else. That was half
@@ -1467,6 +1472,10 @@ do_postsusfs() {
     echo "::endgroup::"
     python3 -I "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/fix_susfs_runtime.py" "$COMMON_KERNEL_FOLDER" "${KSU_FOLDER:-}" ||
         die "postsusfs: the SUSFS repairs did not fit"
+    # apply_susfs_kernel.sh leaves this out on 6.18, where some managers still patch the file after it.
+    [ ! -f "$COMMON_KERNEL_FOLDER/fs/susfs.c" ] || [ ! -f "${KSU_FOLDER:-}/kernel/feature/sucompat.c" ] ||
+        python3 -I "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/fix_susfs_sulog.py" "$KSU_FOLDER" ||
+        die "postsusfs: could not repair the su log"
 }
 
 do_hook() {
@@ -1656,7 +1665,7 @@ do_pathhide() {
     # cannot land, which is how OP15-6.12.81 failed at fuzz 0.
     if grep -q '\*resident = \*shared + __page_size_count(' "$d/fs/proc/task_mmu.c"; then
         REQ_ACCT=pathhide_accounting_pgsplit_integration.patch
-    elif grep -q '__page_size_count(mm->total_vm)' "$d/fs/proc/task_mmu.c"; then
+    elif grep -q '\*resident = __page_size_count(' "$d/fs/proc/task_mmu.c"; then
         REQ_ACCT=pathhide_accounting_pgcompat_integration.patch
     elif grep -q 'get_mm_counter_sum(mm, MM_ANONPAGES)' "$d/fs/proc/task_mmu.c"; then
         REQ_ACCT=pathhide_accounting_6.6_integration.patch
@@ -1981,6 +1990,7 @@ all)
     do_hook
     do_pathhide
     do_ghost
+    [ "${SUSFS_ON:-}" = true ] || do_postsusfs
     do_verify hookless hook pathhide ghost
     ;;
 hookless)

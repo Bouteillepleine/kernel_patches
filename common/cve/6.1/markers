@@ -1,4 +1,7 @@
 # patch|file|kind|value -- consulted only when no variant applies; minsub: n/a if SUBLEVEL < value
+0912-CVE-2024-53206|net/ipv4/inet_connection_sock.c|fixed|^\treqsk_put\(oreq\);$
+0921-CVE-2026-43503|net/core/gro.c|fixed|skb_shinfo\(p\)->flags \|= skb_shinfo\(skb\)->flags & SKBFL_SHARED_FRAG;
+0933-CVE-2026-72322|net/ipv6/mcast.c|fixed|in6_dev_hold_safe\(idev\)
 0019-CVE-2025-40214|Makefile|minsub|141
 0046-CVE-2026-53361|Makefile|minsub|141
 0057-CVE-2026-80521|Makefile|minsub|141
@@ -13,6 +16,6 @@
 0045-CVE-2026-23394|Makefile|minsub|141
 0045-CVE-2026-23394|net/unix/garbage.c|fixed|^void unix_peek_fpl\(
 0925-CVE-2026-46242|fs/eventpoll.c|fixed|^\tfile = epi_fget\(epi\);$
-0926-CVE-2026-58828|drivers/dma-buf/dma-buf.c|fixed|compute_dmabuf_info\(
+0926-CVE-2026-58828|fs/proc/base.c|fixed|get_task_dmabuf_info\(
 0926-CVE-2026-58828|drivers/dma-buf/dma-buf.c|requires|task_dma_buf_info
 0932-CVE-2026-143222|net/unix/garbage.c|requires|^void unix_peek_fpl\(

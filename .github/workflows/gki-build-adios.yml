@@ -256,6 +256,7 @@ jobs:
             [ -f "$B/$f" ] || { echo "::error::$f only in the ADIOS build"; fail=1; }
           done < <(cd "$P" && find . -type f \( -name vmlinux.symvers -o -name Module.symvers \) | sort)
 
+          [ "$nsym" -gt 0 ] || { echo "::error::vmlinux.symvers is empty"; fail=1; }
           SMB=$(find "$B" -name System.map | head -1)
           SMP=$(find "$P" -name System.map | head -1)
           [ -n "$SMB" ] && [ -n "$SMP" ] || { echo "::error::System.map missing"; exit 1; }

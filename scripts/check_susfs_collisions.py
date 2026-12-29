@@ -108,6 +108,14 @@ def split_by_file(patch_path):
     return out
 
 
+def rejects(p, diff_text):
+    """Failed hunk numbers; all of them when patch skipped the file as already applied."""
+    out = p.stdout + p.stderr
+    if re.search(r"out of \d+ hunks? ignored", out):
+        return {str(i + 1) for i in range(len(re.findall(r"^@@ ", diff_text, re.M)))}
+    return set(re.findall(r"Hunk #(\d+) FAILED", out))
+
+
 def failed_hunks(src_file, target_rel, diff_text, workdir):
     """Apply diff_text to a fresh copy of src_file; -> set of failed hunk numbers."""
     root = tempfile.mkdtemp(dir=workdir)
@@ -116,8 +124,7 @@ def failed_hunks(src_file, target_rel, diff_text, workdir):
     shutil.copyfile(src_file, dest)
     p = subprocess.run(["patch", "-p1", "-F0", "--forward", "-d", root],
                        input=diff_text, capture_output=True, text=True)
-    out = p.stdout + p.stderr
-    return set(re.findall(r"Hunk #(\d+) FAILED", out)), root
+    return rejects(p, diff_text), root
 
 
 def expected_rejects(susfs_script, version):
@@ -251,8 +258,7 @@ def main():
                     after = subprocess.run(
                         ["patch", "-p1", "-F0", "--forward", "-d", root],
                         input=sfiles[fname], capture_output=True, text=True)
-                    now = set(re.findall(r"Hunk #(\d+) FAILED",
-                                         after.stdout + after.stderr))
+                    now = rejects(after, sfiles[fname])
                     shutil.rmtree(root, ignore_errors=True)
                     caused = now - baseline[fname]
                     reg = {h for h in caused if "%s:%s" % (fname, h) in allowed}
@@ -267,6 +273,9 @@ def main():
         shutil.rmtree(work, ignore_errors=True)
 
     print("cross-applied %d (patch, file, version) pairs" % pairs)
+    if not pairs:
+        print("::error::nothing was checked, look at --trees and --susfs")
+        return 1
     for v, fname in sorted(skipped_missing):
         print("  note: %s not in trees/%s, not checked" % (fname, v))
 

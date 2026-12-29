@@ -168,7 +168,7 @@ def main():
                        % (path, '() or '.join(names), needle))
             continue
         checked += 1
-        hit = next(((n, sp) for n, sp in found if needle in raw[sp[0]:sp[1]]), None)
+        hit = next(((n, sp) for n, sp in found if needle in clean[sp[0]:sp[1]]), None)
         if hit:
             print('   guard site: %s %s() carries %s' % (path, hit[0], needle))
         else:
@@ -178,7 +178,9 @@ def main():
                           or 'no function at all'))
     for line in bad:
         print('::error::apply_susfs: ' + line)
-    if bad:
+    if not checked and not bad:
+        print('::error::apply_susfs: no guard site was found in ' + root)
+    if bad or not checked:
         return 1
     print('   %d guard site(s) verified in-function' % checked)
     return 0

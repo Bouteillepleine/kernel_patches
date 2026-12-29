@@ -620,7 +620,7 @@ new file mode 100644
 index 0000000..ab2e704
 --- /dev/null
 +++ b/net/ipv4/tcp_bbr3.c
-@@ -0,0 +1,2390 @@
+@@ -0,0 +1,2393 @@
 +/* BBR (Bottleneck Bandwidth and RTT) congestion control
 + *
 + * BBR is a model-based congestion control algorithm that aims for low queues,
@@ -910,8 +910,8 @@ index 0000000..ab2e704
 +
 +static inline struct bbr3 *bbr3_get_priv(const struct sock *sk)
 +{
-+	/* Read the address value out of slot 0 of the 104-byte array space */
-+	return *(struct bbr3 **)inet_csk_ca(sk);
++	/* slot 12: bbr's lockless get_info shows slot 0 to apps */
++	return *((struct bbr3 **)inet_csk_ca(sk) + 12);
 +}
 +
 +/* This connection can use ECN if both endpoints have signaled ECN support in
@@ -2614,7 +2614,10 @@ index 0000000..ab2e704
 +		/* Fail closed: ctx alloc failed in bbr3_init(); behave as Reno
 +		 * instead of freezing cwnd. ssthresh/undo fall back to Reno too.
 +		 */
-+		tcp_reno_cong_avoid(sk, 0, rs->acked_sacked);
++		if (tcp_in_cwnd_reduction(sk))
++			tcp_snd_cwnd_set(tp, min(tcp_snd_cwnd(tp), tp->snd_ssthresh));
++		else
++			tcp_reno_cong_avoid(sk, 0, rs->acked_sacked);
 +		return;
 +	}
 +
@@ -2655,7 +2658,7 @@ index 0000000..ab2e704
 +static void bbr3_init(struct sock *sk)
 +{
 +	struct tcp_sock *tp = tcp_sk(sk);
-+	struct bbr3 **bbr3_ptr = (struct bbr3 **)inet_csk_ca(sk);
++	struct bbr3 **bbr3_ptr = (struct bbr3 **)inet_csk_ca(sk) + 12;
 +	struct bbr3 *bbr;
 +
 +	bbr = kmem_cache_zalloc(bbr3_cache, GFP_ATOMIC | __GFP_NOWARN);
@@ -2750,7 +2753,7 @@ index 0000000..ab2e704
 +
 +__used noinline static void bbr3_release(struct sock *sk)
 +{
-+	struct bbr3 **bbr3_ptr = (struct bbr3 **)inet_csk_ca(sk);
++	struct bbr3 **bbr3_ptr = (struct bbr3 **)inet_csk_ca(sk) + 12;
 +
 +	tcp_sk(sk)->ecn_flags &= ~TCP_ECN_ECT_PERMANENT;
 +
@@ -3058,7 +3061,7 @@ index 6042766..e33922c 100644
 +	if (ca_ops && (ca_ops->flags & TCP_CONG_HAS_LOSS_HOOK)) {
 +		void (*hook)(struct sock *, const struct sk_buff *);
 +
-+		bbr3 = *(struct bbr3 **)inet_csk_ca(sk);
++		bbr3 = *((struct bbr3 **)inet_csk_ca(sk) + 12);
 +		hook = bbr3 ? READ_ONCE(bbr3->skb_marked_lost) : NULL;
 +		if (hook)
 +			hook(sk, skb);

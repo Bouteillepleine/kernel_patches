@@ -17,8 +17,7 @@
 #
 # security/selinux/selinuxfs.c: the enable patch removes the manager's own
 # context, access and status handlers and counts on SUSFS's, so they stay in and
-# fix_susfs_selinuxfs.py joins them with NoMount's sel_poison_ctx(). 6.18 still
-# drops the file.
+# fix_susfs_selinuxfs.py joins them with NoMount's sel_poison_ctx().
 #
 # A reject the surgery cannot resolve is a HARD FAILURE. Half-applied hiding
 # compiles, boots, and lies about what it hides.
@@ -254,7 +253,7 @@ apply_ports() {
 }
 
 do_prepare() { # do_prepare <patch-to-reconcile>
-    local patch="$1" rejects sublevel drop=()
+    local patch="$1" rejects sublevel
     sublevel="$(grep -m1 '^SUBLEVEL' Makefile | tr -d ' ' || true)"
     note "tree: ${ANDROID_VER:-?}-${KERNEL_VER:-?} ${sublevel:-SUBLEVEL=?}  patch: $(basename "$SRC_PATCH") ($BRANCH)"
 
@@ -268,8 +267,7 @@ do_prepare() { # do_prepare <patch-to-reconcile>
     fi
 
     gate "$patch" $rejects
-    [ "$KERNEL_VER" != 6.18 ] || drop=(--drop security/selinux/selinuxfs.c)
-    python3 -I "$SURGERY" "${drop[@]}" "$patch" . $rejects
+    python3 -I "$SURGERY" "$patch" . $rejects
 
     if ! patch -p1 -F0 --forward --dry-run < "$patch" >/dev/null 2>&1; then
         echo "::error::apply_susfs_kernel: the patch still rejects after reconciliation"
@@ -296,7 +294,7 @@ do_apply() { # do_apply <reconciled-patch>
 }
 
 do_verify() {
-    local tm=fs/proc/task_mmu.c before SUSVER SH SL
+    local tm=fs/proc/task_mmu.c before SUSVER SH SL f n=0
 
     # OPEN_REDIRECT calls VMA_PAD_START() and __fold_filemap_fixup_entry(), which
     # only exist on GKI branches carrying Google's page-size-migration work.
@@ -367,17 +365,16 @@ do_verify() {
     fi
 
     # ---- assertions ---------------------------------------------------------
-    if [ "$KERNEL_VER" = 6.18 ]; then
-        ! grep -qE 'fake_status|susfs_sel_write' security/selinux/selinuxfs.c || die "SUSFS selinuxfs hunks reached 6.18"
-    else
-        python3 -I "$HERE/fix_susfs_selinuxfs.py" . "$KSU_FOLDER" || die "the SELinux hiding is not wired up"
-    fi
+    python3 -I "$HERE/fix_susfs_selinuxfs.py" . "$KSU_FOLDER" || die "the SELinux hiding is not wired up"
     # Every guard in the function it belongs to -- the symbol checks below prove a
     # hunk was not DROPPED, and cannot see one that was placed in the wrong body.
     python3 -I "$GUARDS" .
-    for sym in SUSFS_IS_INODE_SUS_MAP susfs_is_current_proc_umounted_app; do
-        grep -rqs "$sym" fs include/linux || die "$sym never reached the tree"
-    done
+    # The symbols are in SUSFS's own files too, so ask each file its patch edits.
+    while read -r f; do
+        grep -qsi susfs "$f" || die "$f has none of the SUSFS edits"
+        n=$((n + 1))
+    done < <(awk '/^\+\+\+ b\//{f=substr($2,3)} /^@@/&&f{print f; f=""}' "$SRC_PATCH")
+    [ "$n" -ge 10 ] || die "read only $n file names from $SRC_PATCH"
     grep -q 'obj-$(CONFIG_KSU_SUSFS) += susfs.o' fs/Makefile || die "fs/Makefile does not build susfs.o"
     grep -q 'susfs_init[[:space:]]*();' "$KSU_FOLDER/kernel/core/init.c" || die "susfs_init() is not called from the KSU tree"
     if awk '/^enum clear_refs_types \{/{f=1} f&&/CONFIG_KSU_SUSFS/{bad=1} f&&/^\};/{f=0} END{exit !bad}' "$tm"; then

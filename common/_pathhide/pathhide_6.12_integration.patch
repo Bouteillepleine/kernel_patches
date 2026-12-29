@@ -56,7 +56,16 @@
  		smap_gather_stats(vma, &mss, 0);
  		last_vma_end = vma->vm_end;
  
-@@ -3267,10 +3282,14 @@ static int show_numa_map(struct seq_file *m, void *v)
+@@ -1422,6 +1437,8 @@ static int show_smaps_rollup(struct seq_file *m, void *v)
+ 
+ 			/* Case 1 and 2 above */
+ 			if (vma->vm_start >= last_vma_end) {
++				if (vma->vm_file && pathhide_match_file(vma->vm_file))
++					continue;
+ 				smap_gather_stats(vma, &mss, 0);
+ 				last_vma_end = vma->vm_end;
+ 				continue;
+@@ -3267,10 +3284,14 @@ static int show_numa_map(struct seq_file *m, void *v)
  	struct mempolicy *pol;
  	pgoff_t ilx;
  	int nid;
