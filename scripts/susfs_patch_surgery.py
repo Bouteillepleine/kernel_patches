@@ -593,14 +593,33 @@ def place_getattr_nosec_kstat(tree, hunk):
     tail = '\t\tgeneric_fillattr(idmap, request_mask, inode, stat);\n\t}\n'
     if body.count('\tif (inode->i_op->getattr) {\n') != 1 or body.count(tail) != 1:
         return None
+    # The mark is kept in locals, as keep_kstat_mark() does on the older shape:
+    # overlayfs and the NoMount engine fill *stat from another file and wipe it.
+    decl = '\tstruct mnt_idmap *idmap;\n'
+    if body.count(decl) != 1:
+        return None
+    body = body.replace(decl, decl +
+        '#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n'
+        '\tu32 sus;\n'
+        '\tu64 sus_mnt_id;\n'
+        '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n')
     body = body.replace('\tif (inode->i_op->getattr) {\n',
-                        added_runs(hunk)[0] + '\n\tif (inode->i_op->getattr) {\n')
+                        added_runs(hunk)[0] + '\n'
+        '#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n'
+        '\tsus = stat->result_mask & (STATX_SUS_KSTAT | STATX_SUS_KSTAT_FUSE);\n'
+        '\tsus_mnt_id = stat->mnt_id;\n'
+        '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n'
+        '\tif (inode->i_op->getattr) {\n')
     body = body.replace(tail, tail +
         '#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n'
-        '\tif (stat->result_mask & STATX_SUS_KSTAT)\n'
-        '\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT);\n'
-        '\telse if (stat->result_mask & STATX_SUS_KSTAT_FUSE)\n'
-        '\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT_FUSE);\n'
+        '\tif (sus) {\n'
+        '\t\tstat->result_mask |= sus;\n'
+        '\t\tstat->mnt_id = sus_mnt_id;\n'
+        '\t\tif (sus & STATX_SUS_KSTAT)\n'
+        '\t\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT);\n'
+        '\t\telse\n'
+        '\t\t\tsusfs_sus_kstat_spoof_generic_fillattr(inode, stat, STATX_SUS_KSTAT_FUSE);\n'
+        '\t}\n'
         '#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n')
     write(path, s[:span[0]] + body + s[span[1]:])
     return 'marked before ->getattr() and spoofed after it in vfs_getattr_nosec()'
