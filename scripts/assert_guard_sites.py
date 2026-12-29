@@ -168,7 +168,7 @@ def main():
                        % (path, '() or '.join(names), needle))
             continue
         checked += 1
-        hit = next(((n, sp) for n, sp in found if needle in raw[sp[0]:sp[1]]), None)
+        hit = next(((n, sp) for n, sp in found if needle in clean[sp[0]:sp[1]]), None)
         if hit:
             print('   guard site: %s %s() carries %s' % (path, hit[0], needle))
         else:

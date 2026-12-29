@@ -250,7 +250,7 @@ ksu_seqno_form() { # ksu_seqno_form <rules.c>
     local f="$1" n
     [ -f "$f" ] || { echo missing; return 0; }
     if grep -qF 'reset_avc_cache(u32 seqno)' "$f"; then
-        n="$(grep -cF 'latest_granting = old_pol->latest_granting + 1' "$f")"
+        n="$(grep -cF 'latest_granting = old_pol->latest_granting + 1' "$f" || true)"
         if [ "$n" = 2 ]; then echo upstream; else echo "split:$n"; fi
         return 0
     fi
@@ -932,8 +932,8 @@ verify_hook() {
     # bare `return error;`. Assert the shape that is THERE, which is what
     # verify_hook_probe_susfs() already does for susfs's single-parse copy; running
     # the two-arm pair against it would red-line a correctly patched tree.
-    case "$(ksu_setprocattr_body "$hide")" in
-    *"error == -EAGAIN"*)
+    case "$(ksu_setprocattr_form "$hide")" in
+    live | base)
         awk_probe_failure_arm "$hide" ||
             die "_hook: the timing probe is only on the else arm of the setprocattr hook. Whatever upstream's condition is now, the newline-prefixed payload reaches the parse and dies in it early while the well-formed one pays for the live type and range lookup -- and nothing charges that back. That is 'Positive A-B timing asymmetry', i.e. a DANGER SELinux card, on any core slow enough to resolve 52ns."
         awk_abort_creds_arm "$hide" ||
@@ -1656,7 +1656,7 @@ do_pathhide() {
     # cannot land, which is how OP15-6.12.81 failed at fuzz 0.
     if grep -q '\*resident = \*shared + __page_size_count(' "$d/fs/proc/task_mmu.c"; then
         REQ_ACCT=pathhide_accounting_pgsplit_integration.patch
-    elif grep -q '__page_size_count(mm->total_vm)' "$d/fs/proc/task_mmu.c"; then
+    elif grep -q '\*resident = __page_size_count(' "$d/fs/proc/task_mmu.c"; then
         REQ_ACCT=pathhide_accounting_pgcompat_integration.patch
     elif grep -q 'get_mm_counter_sum(mm, MM_ANONPAGES)' "$d/fs/proc/task_mmu.c"; then
         REQ_ACCT=pathhide_accounting_6.6_integration.patch
@@ -1981,6 +1981,7 @@ all)
     do_hook
     do_pathhide
     do_ghost
+    [ "${SUSFS_ON:-}" = true ] || do_postsusfs
     do_verify hookless hook pathhide ghost
     ;;
 hookless)

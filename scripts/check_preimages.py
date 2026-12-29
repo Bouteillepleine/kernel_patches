@@ -34,6 +34,7 @@ Exit 1 if any hunk's pre-image occurs more than once in any tree.
 """
 import argparse
 import os
+import re
 import sys
 
 VERSIONS = ["5.10", "5.15", "6.1", "6.6", "6.12", "6.18"]
@@ -46,7 +47,7 @@ def hunks(path, want_added=False):
     diff's leading marker column stripped -- i.e. exactly the bytes `patch` has
     to find in the target file.
 
-    With want_added=True, yields (target, preimage, added_text) instead.
+    With want_added=True, yields (target, preimage, postimage) instead.
     """
     with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
         lines = f.read().replace("\r\n", "\n").split("\n")
@@ -75,12 +76,15 @@ def hunks(path, want_added=False):
         elif cur is not None:
             if ln.startswith((" ", "-")):
                 cur.append(ln[1:] + "\n")
+                if ln[0] == " ":
+                    add.append(ln[1:] + "\n")
             elif ln.startswith("+"):
                 add.append(ln[1:] + "\n")
             elif ln == "":
                 # A context line that is genuinely blank; some editors drop the
                 # leading space. Treat it as context rather than as the end.
                 cur.append("\n")
+                add.append("\n")
             else:
                 yield emit()
                 cur = add = None
@@ -116,7 +120,7 @@ def main():
                 if not os.path.exists(src):
                     continue
                 body = open(src, encoding="utf-8", errors="surrogateescape").read()
-                counts.append((v, body.count(pre)))
+                counts.append((v, len(re.findall("^(?=%s)" % re.escape(pre), body, re.M))))
             if not counts:
                 continue
             amb = [(v, c) for v, c in counts if c > 1]

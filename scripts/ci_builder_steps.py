@@ -42,7 +42,7 @@ def fleet():
     out = {}
     for f in sorted(glob.glob(B + "/configs/**/*.json", recursive=True)):
         c = json.load(open(f))
-        if c["kernel_version"] != KV:
+        if c["kernel_version"] != KV or not re.search(os.environ.get("ONLY", ""), c["model"]):
             continue
         t = ET.parse(glob.glob(f"{B}/manifests/**/{c['manifest']}", recursive=True)[0]).getroot()
         rem = {x.get("name"): x.get("fetch") for x in t.iter("remote")}
@@ -90,7 +90,7 @@ def run(item):
     try:
         fetch(url, rev, FILES, k)
         kp = w + "/kp"
-        shutil.copytree(KP, kp, ignore=shutil.ignore_patterns(".git", ".verify", "steps-work", "ccache"))
+        shutil.copytree(KP, kp, ignore=shutil.ignore_patterns(".git", ".verify", "steps-work", "ccache", os.path.basename(WORK)))
         os.makedirs(w + "/tmp")
         if not os.path.exists(k + "/modules.bzl"):
             open(k + "/modules.bzl", "w").close()
@@ -155,7 +155,7 @@ if left:
     sys.exit("::error::not read by the CVE step: " + " ".join(os.path.relpath(f, KP) for f in left))
 if os.path.exists(WORK):
     sys.exit(f"{WORK} already exists")
-todo = {k: c for k, c in fleet().items() if re.search(os.environ.get("ONLY", ""), c["model"])}
+todo = fleet()
 if not todo:
     sys.exit(f"::error::the builder has no {KV} config")
 print(f"{KV}: {len(todo)} trees, {len(FILES)} files each", flush=True)

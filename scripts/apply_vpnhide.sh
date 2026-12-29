@@ -124,25 +124,9 @@ clone_backend() {
     local ref="${VPNHIDE_REF:-main}"
     local dst="$GITHUB_WORKSPACE/vpnhide_next_backend"
 
-    if [ -d "$dst/.git" ]; then
-        echo "vpnhide: reusing $dst"
-    else
-        rm -rf "$dst"
-        # Full clone, not --depth 1: VPNHIDE_REF is allowed to be a SHA so a
-        # build can be pinned, and a shallow clone of a branch cannot check one
-        # out. Stale refs are the other half of this -- a *_ref naming a branch
-        # the remote has since pruned fails here, loudly, rather than three
-        # stages later with a confusing diagnostic.
-        git clone --quiet "$url" "$dst" || die "cannot clone $url"
-    fi
-    git -C "$dst" fetch --quiet --all --tags ||
-        die "cannot fetch $url -- refusing to build from whatever this clone already had"
-    # origin/<ref> FIRST, and this is not a detail. `fetch` updates origin/main;
-    # it does not move the local main. So on a runner that reused a clone from
-    # an earlier build, `checkout --detach main` resolves the STALE local
-    # branch and the build silently carries an old revision while the log
-    # prints the ref the user asked for. Only fall back to the bare name, which
-    # is what a tag or a SHA needs.
+    rm -rf "$dst"
+    # Full clone, not --depth 1: VPNHIDE_REF may be a SHA, and a shallow clone of a branch cannot check one out.
+    git clone --quiet "$url" "$dst" || die "cannot clone $url"
     local resolved=""
     if git -C "$dst" rev-parse --verify --quiet "origin/$ref^{commit}" >/dev/null; then
         resolved="origin/$ref"

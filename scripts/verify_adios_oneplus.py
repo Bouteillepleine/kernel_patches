@@ -270,12 +270,10 @@ def compat_check(t, v, g):
         need('limit_depth after data->hctx', bool(calls) and seth != -1 and seth < calls[-1], 'called before hctx is set')
     else:
         need('queue_hw_ctx array', re.search(r'struct blk_mq_hw_ctx\s+\*\*queue_hw_ctx;', blkdev) is not None, 'not an array')
-    if v < g['hrtimer_setup']:
-        need('no hrtimer_setup', re.search(r'\bhrtimer_setup\s*\(', t.read('include/linux/hrtimer.h')) is None, 'tree has it')
-    if v < g['timer_container_of']:
-        need('no timer_container_of', 'timer_container_of' not in t.read('include/linux/timer.h'), 'tree has it')
-    if v < g['blk_mq_set_min_shallow_depth']:
-        need('no blk_mq_set_min_shallow_depth', 'blk_mq_set_min_shallow_depth(' not in t.read('block/blk-mq.h', 'include/linux/blk-mq.h') + mq, 'tree has it')
+    for f, text in (('hrtimer_setup', t.read('include/linux/hrtimer.h')), ('timer_container_of', t.read('include/linux/timer.h')),
+                    ('blk_mq_set_min_shallow_depth', t.read('block/blk-mq-sched.h', 'block/blk-mq.h', 'include/linux/blk-mq.h') + mq)):
+        has = re.search(rf'\b{f}\s*\(', text) is not None
+        need(f, has == (v >= g[f]), 'tree has it' if has else 'tree lacks it')
     elv = t.read('block/elevator.h', 'include/linux/elevator.h')
 
     def sig(op):
@@ -300,7 +298,7 @@ def main():
     ap.add_argument('--work', required=True)
     a = ap.parse_args()
 
-    fleet = fleet_from_builder(a.builder)
+    fleet = fleet_from_builder(a.builder) or sys.exit(f'::error::no configs found in {a.builder}')
     trees = collections.OrderedDict()
     for x in fleet:
         key = (x['remote'], x['name'], x['rev'], x['sub'])
