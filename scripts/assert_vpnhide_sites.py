@@ -51,6 +51,7 @@ not, and a verifier that fails on a rename gets deleted rather than fixed.
 """
 import io
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -78,6 +79,7 @@ SITES = [
 
     ('net/core/fib_rules.c', 'fib_nl_fill_rule', True),
     ('net/core/neighbour.c', 'neigh_get', False),
+    ('net/core/net-procfs.c', 'dev_seq_show', True),
 
     ('net/core/rtnetlink.c', 'rtnl_fill_ifinfo', True),
     ('net/core/rtnetlink.c', 'rtnl_fdb_dump', False),
@@ -200,6 +202,14 @@ def main():
     bad = []
     placed = 0
     files_seen = 0
+
+    found = subprocess.run(['grep', '-rlE', '--include=*.c', r'\bvpnhide_',
+                            'fs', 'kernel', 'mm', 'net', 'security', 'drivers/net'],
+                           cwd=root, capture_output=True, text=True).stdout.split()
+    for path in sorted(found):
+        if path not in allowed and not path.startswith('security/vpnhide/'):
+            bad.append('%s: carries a vpnhide_ call but is not in SITES. Read the '
+                       'site, and if it is wanted, add it.' % path)
 
     for path in sorted(allowed):
         try:
