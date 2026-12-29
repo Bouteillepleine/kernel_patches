@@ -238,6 +238,10 @@ def namei():
                 r"\1" + PATH_ON + "\t\t\tif (nd->path.dentry->d_inode &&\n\t\t\t\tsusfs_is_inode_sus_path(nd->path.dentry->d_inode))\n"
                 "\t\t\t\treturn -ENOENT;\n" + PATH_OFF + r"\2", "link_path_walk()", rx=True)
         s = s.replace(b, n)
+    # 6.18 walks nd->pathname, and the redirect leaves it on the name it frees
+    if re.search(r"^\tconst char \*pathname;$", s, re.M) and "= old_name;" in s:
+        s = sub(s, "\t\tnd->name = old_name;\n", "\t\tnd->name = old_name;\n\t\tnd->pathname = old_name->name;\n", "path_openat()")
+        print("open_redirect: a second try walks the asked name")
     if re.search(r"found_sus_path = true|, &susfs_fake_qstr_name, &", s):
         die("fs/namei.c still looks up the fake name")
 
