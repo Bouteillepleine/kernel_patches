@@ -1,0 +1,88 @@
+--- a/fs/proc/array.c
++++ b/fs/proc/array.c
+@@ -207,16 +207,19 @@ static inline void task_state(struct seq
+ 
+ #ifdef CONFIG_PID_NS
+-	seq_puts(m, "\nNStgid:");
+-	for (g = ns->level; g <= pid->level; g++)
+-		seq_put_decimal_ull(m, "\t", task_tgid_nr_ns(p, pid->numbers[g].ns));
+-	seq_puts(m, "\nNSpid:");
+-	for (g = ns->level; g <= pid->level; g++)
+-		seq_put_decimal_ull(m, "\t", task_pid_nr_ns(p, pid->numbers[g].ns));
+-	seq_puts(m, "\nNSpgid:");
+-	for (g = ns->level; g <= pid->level; g++)
+-		seq_put_decimal_ull(m, "\t", task_pgrp_nr_ns(p, pid->numbers[g].ns));
+-	seq_puts(m, "\nNSsid:");
+-	for (g = ns->level; g <= pid->level; g++)
+-		seq_put_decimal_ull(m, "\t", task_session_nr_ns(p, pid->numbers[g].ns));
++	/* only container tasks: stock Android kernels have no PID_NS */
++	if (pid->level) {
++		seq_puts(m, "\nNStgid:");
++		for (g = ns->level; g <= pid->level; g++)
++			seq_put_decimal_ull(m, "\t", task_tgid_nr_ns(p, pid->numbers[g].ns));
++		seq_puts(m, "\nNSpid:");
++		for (g = ns->level; g <= pid->level; g++)
++			seq_put_decimal_ull(m, "\t", task_pid_nr_ns(p, pid->numbers[g].ns));
++		seq_puts(m, "\nNSpgid:");
++		for (g = ns->level; g <= pid->level; g++)
++			seq_put_decimal_ull(m, "\t", task_pgrp_nr_ns(p, pid->numbers[g].ns));
++		seq_puts(m, "\nNSsid:");
++		for (g = ns->level; g <= pid->level; g++)
++			seq_put_decimal_ull(m, "\t", task_session_nr_ns(p, pid->numbers[g].ns));
++	}
+ #endif
+ 	seq_putc(m, '\n');
+--- a/fs/proc/namespaces.c
++++ b/fs/proc/namespaces.c
+@@ -2,4 +2,5 @@
+ #include <linux/proc_fs.h>
+ #include <linux/nsproxy.h>
++#include <linux/version.h>
+ #include <linux/ptrace.h>
+ #include <linux/namei.h>
+@@ -40,6 +41,26 @@
+ #endif
+ };
+ 
++/* An app outside a container sees the entries a stock Android kernel has. */
++static bool proc_ns_hidden(const struct proc_ns_operations *ops)
++{
++#if defined(CONFIG_PID_NS) || defined(CONFIG_IPC_NS)
++	if (from_kuid(&init_user_ns, current_uid()) % 100000 < 10000 ||
++	    task_active_pid_ns(current) != &init_pid_ns)
++		return false;
++#endif
++	/* many stock 6.1 kernels do have IPC_NS */
++#if defined(CONFIG_IPC_NS) && LINUX_VERSION_CODE >> 8 != KERNEL_VERSION(6, 1, 0) >> 8
++	if (ops == &ipcns_operations)
++		return true;
++#endif
++#ifdef CONFIG_PID_NS
++	if (ops == &pidns_operations || ops == &pidns_for_children_operations)
++		return true;
++#endif
++	return false;
++}
++
+ static const char *proc_ns_get_link(struct dentry *dentry,
+ 				    struct inode *inode,
+ 				    struct delayed_call *done)
+@@ -131,7 +152,8 @@ static int proc_ns_dir_readdir(struct fi
+ 	last = &ns_entries[ARRAY_SIZE(ns_entries) - 1];
+ 	while (entry <= last) {
+ 		const struct proc_ns_operations *ops = *entry;
+-		if (!proc_fill_cache(file, ctx, ops->name, strlen(ops->name),
++		if (!proc_ns_hidden(ops) &&
++		    !proc_fill_cache(file, ctx, ops->name, strlen(ops->name),
+ 				     proc_ns_instantiate, task, ops))
+ 			break;
+ 		ctx->pos++;
+@@ -166,7 +188,7 @@ static struct dentry *proc_ns_dir_lookup
+ 		if (!memcmp(dentry->d_name.name, (*entry)->name, len))
+ 			break;
+ 	}
+-	if (entry == last)
++	if (entry == last || proc_ns_hidden(*entry))
+ 		goto out;
+ 
+ 	res = proc_ns_instantiate(dentry, task, *entry);

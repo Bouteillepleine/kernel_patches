@@ -1,0 +1,17 @@
+--- a/fs/notify/inotify/inotify_user.c
++++ b/fs/notify/inotify/inotify_user.c
+@@ -370,6 +370,14 @@
+ 	int error;
+ 
+ 	error = user_path_at(AT_FDCWD, dirname, flags, path);
++	if (!error) {
++		extern bool ghost_hidden_path(const struct path *gp);
++
++		if (unlikely(ghost_hidden_path(path))) {
++			path_put(path);
++			error = -ENOENT;
++		}
++	}
+ 	if (error)
+ 		return error;
+ 	/* you can only watch an inode if you have read permissions on it */

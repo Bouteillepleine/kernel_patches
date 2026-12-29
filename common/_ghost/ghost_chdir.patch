@@ -1,0 +1,20 @@
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -531,11 +531,16 @@ static const struct file_operations empty_fops
+ 
+ SYSCALL_DEFINE1(chdir, const char __user *, filename)
+ {
+-	struct path path;
++	extern bool ghost_hidden_path(const struct path *gp);
++	struct path path;
+ 	int error;
+ 	unsigned int lookup_flags = LOOKUP_FOLLOW | LOOKUP_DIRECTORY;
+ retry:
+ 	error = user_path_at(AT_FDCWD, filename, lookup_flags, &path);
++	if (!error && unlikely(ghost_hidden_path(&path))) {
++		path_put(&path);
++		error = -ENOENT;
++	}
+ 	if (error)
+ 		goto out;
+ 

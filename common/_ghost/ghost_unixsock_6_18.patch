@@ -1,0 +1,37 @@
+--- a/net/unix/af_unix.c
++++ b/net/unix/af_unix.c
+@@ -1236,6 +1236,14 @@ static struct sock *unix_find_bsd(struct sockaddr_un *sunaddr, int addr_len,
+ 		err = kern_path(sunaddr->sun_path, LOOKUP_FOLLOW, &path);
+ 		if (err)
+ 			goto fail;
++		{
++			extern bool ghost_hidden_path(const struct path *gp) __attribute__((weak));
++
++			if (ghost_hidden_path && unlikely(ghost_hidden_path(&path))) {
++				err = -ENOENT;
++				goto path_put;
++			}
++		}
+ 
+ 		err = path_permission(&path, MAY_WRITE);
+ 		if (err)
+@@ -1276,6 +1284,19 @@ static struct sock *unix_find_abstract(struct net *net,
+ 	unsigned int hash = unix_abstract_hash(sunaddr, addr_len, type);
+ 	struct dentry *dentry;
+ 	struct sock *sk;
++	{
++		/* Answer what an absent listener answers: unix_find_socket_byname()
++		 * below gives the same -ECONNREFUSED when nothing is bound, so a
++		 * hidden @name cannot be told from one that was never there. Every
++		 * connect(2) and sendto(2) on an abstract name reaches here.
++		 */
++		extern bool ghost_abstract_hidden(const char *gname, int glen) __attribute__((weak));
++
++		if (ghost_abstract_hidden && sunaddr->sun_path[0] == '\0' &&
++		    ghost_abstract_hidden(sunaddr->sun_path + 1,
++					  addr_len - offsetof(struct sockaddr_un, sun_path) - 1))
++			return ERR_PTR(-ECONNREFUSED);
++	}
+ 
+ 	sk = unix_find_socket_byname(net, sunaddr, addr_len, hash);
+ 	if (!sk)

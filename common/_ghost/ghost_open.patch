@@ -1,0 +1,28 @@
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -3742,4 +3742,25 @@
+ 			return error;
+ 	}
++	{
++		extern bool ghost_hidden_path(const struct path *gp);
++
++		if (!(file->f_mode & FMODE_CREATED) &&
++		    unlikely(ghost_hidden_path(&nd->path))) {
++			/*
++			 * Under O_CREAT an absent name is answered by the
++			 * create checks, not the lookup: -EROFS on a read-only
++			 * mount, else -EACCES, as in filename_create().
++			 */
++			if (op->open_flag & O_CREAT) {
++				int gerr = mnt_want_write(nd->path.mnt);
++
++				if (gerr)
++					return gerr;
++				mnt_drop_write(nd->path.mnt);
++				return -EACCES;
++			}
++			return -ENOENT;
++		}
++	}
+ 	if (!(file->f_mode & FMODE_CREATED))
+ 		audit_inode(nd->name, nd->path.dentry, 0);

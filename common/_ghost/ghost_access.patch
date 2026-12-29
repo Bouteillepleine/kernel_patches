@@ -1,0 +1,18 @@
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -495,6 +495,15 @@ retry:
+ 	if (res)
+ 		goto out;
+ 
++	{
++		extern bool ghost_hidden_path(const struct path *gp);
++
++		if (unlikely(ghost_hidden_path(&path))) {
++			res = -ENOENT;
++			goto out_path_release;
++		}
++	}
++
+ 	inode = d_backing_inode(path.dentry);
+ 
+ 	if ((mode & MAY_EXEC) && S_ISREG(inode->i_mode)) {

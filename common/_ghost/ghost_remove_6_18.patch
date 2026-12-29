@@ -1,0 +1,34 @@
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -4665,6 +4665,15 @@ int do_rmdir(int dfd, struct filename *name)
+ 	error = PTR_ERR(dentry);
+ 	if (IS_ERR(dentry))
+ 		goto exit3;
++	{
++		extern bool ghost_hidden_path(const struct path *gp);
++		struct path gpath = { .mnt = path.mnt, .dentry = dentry };
++
++		if (unlikely(ghost_hidden_path(&gpath))) {
++			error = -ENOENT;
++			goto exit4;
++		}
++	}
+ 	error = security_path_rmdir(&path, dentry);
+ 	if (error)
+ 		goto exit4;
+@@ -4794,6 +4803,15 @@ int do_unlinkat(int dfd, struct filename *name)
+ 	error = PTR_ERR(dentry);
+ 	if (!IS_ERR(dentry)) {
+ 
++		{
++			extern bool ghost_hidden_path(const struct path *gp);
++			struct path gpath = { .mnt = path.mnt, .dentry = dentry };
++
++			if (unlikely(ghost_hidden_path(&gpath))) {
++				error = -ENOENT;
++				goto exit3;
++			}
++		}
+ 		/* Why not before? Because we want correct error value */
+ 		if (last.name[last.len])
+ 			goto slashes;
