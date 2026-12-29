@@ -294,7 +294,7 @@ do_apply() { # do_apply <reconciled-patch>
 }
 
 do_verify() {
-    local tm=fs/proc/task_mmu.c before SUSVER SH SL f n=0
+    local tm=fs/proc/task_mmu.c before SUSVER SH SL f n=0 edited
 
     # OPEN_REDIRECT calls VMA_PAD_START() and __fold_filemap_fixup_entry(), which
     # only exist on GKI branches carrying Google's page-size-migration work.
@@ -365,7 +365,17 @@ do_verify() {
     fi
 
     # ---- assertions ---------------------------------------------------------
-    python3 -I "$HERE/fix_susfs_selinuxfs.py" . "$KSU_FOLDER" || die "the SELinux hiding is not wired up"
+    edited="$(awk '/^\+\+\+ b\//{f=substr($2,3)} /^@@/&&f{print f; f=""}' "$SRC_PATCH")"
+    # BakaSU and FinaSU answer selinuxfs themselves, so their builders take its hunks out of the patch.
+    if grep -qx 'security/selinux/selinuxfs\.c' <<< "$edited"; then
+        python3 -I "$HERE/fix_susfs_selinuxfs.py" . "$KSU_FOLDER" || die "the SELinux hiding is not wired up"
+    else
+        ! grep -qE 'fake_status|susfs_sel_write' security/selinux/selinuxfs.c || die "SUSFS selinuxfs hunks are in, but not in its patch"
+        SH="$KSU_FOLDER/kernel/feature/selinux_hide.c"
+        if grep -qs '^void initialize_fake_status(' "$SH" && ! grep -q '^static void initialize_fake_status(' "$SH"; then
+            die "the KSU tree counts on SUSFS's selinuxfs.c, and the patch has none"
+        fi
+    fi
     # Every guard in the function it belongs to -- the symbol checks below prove a
     # hunk was not DROPPED, and cannot see one that was placed in the wrong body.
     python3 -I "$GUARDS" .
@@ -373,7 +383,7 @@ do_verify() {
     while read -r f; do
         grep -qsi susfs "$f" || die "$f has none of the SUSFS edits"
         n=$((n + 1))
-    done < <(awk '/^\+\+\+ b\//{f=substr($2,3)} /^@@/&&f{print f; f=""}' "$SRC_PATCH")
+    done <<< "$edited"
     [ "$n" -ge 10 ] || die "read only $n file names from $SRC_PATCH"
     grep -q 'obj-$(CONFIG_KSU_SUSFS) += susfs.o' fs/Makefile || die "fs/Makefile does not build susfs.o"
     grep -q 'susfs_init[[:space:]]*();' "$KSU_FOLDER/kernel/core/init.c" || die "susfs_init() is not called from the KSU tree"
