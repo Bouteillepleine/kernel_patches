@@ -1,7 +1,7 @@
 name: 🧪 run the builders' patch steps on every tree
 
-# CVE, NTSync, KABI, HMBIRD, Droidspaces, BBRv3, vendor modules, BORE and ADIOS:
-# the builder's own steps, on the trees its manifests pin. Nothing is compiled.
+# CVE, KernelSU Next, NoMount, SUSFS, NTSync, KABI, HMBIRD, Droidspaces, BBRv3, vendor modules,
+# BORE and ADIOS: the builder's own steps, on the trees its manifests pin. Nothing is compiled.
 
 on:
   push:
@@ -9,6 +9,8 @@ on:
     paths: &paths
       - 'common/**'
       - 'experimental/**'
+      - 'next/**'
+      - 'gki_ptrace.patch'
       - 'oneplus/**'
       - 'scripts/**'
       - '.github/workflows/verify-builder-steps.yml'

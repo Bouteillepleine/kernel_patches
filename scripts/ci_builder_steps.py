@@ -14,21 +14,28 @@ import yaml
 KP = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 B, KV = os.path.abspath(sys.argv[1]), sys.argv[2]
 WORK = os.path.abspath(sys.argv[3] if len(sys.argv) > 3 else "steps-work")
+HIDING = ["Add KernelSU Next", "Fix KSU SELinux symbol calls under CFI", "Apply NoMount (hookless) Patch",
+          "Record NoMount Version", "Verify NoMount stack", "Apply SUSFS", "Keep app seccomp filters when KSU grants root"]
 STEPS = ["Clean Up ABI Protected Exports", "Fix OPlus duplicate exports", "Fix OPlus task_struct KABI slots",
          "Fix OPlus sched_ext leak", "Pin KABI type strings", "Fix MTK firmware dotdot exception",
-         "Apply CVE backports", "Apply Other Patches", "Apply NTSync Patch", "Apply Unicode Fix Patch",
+         "Apply CVE backports", *HIDING, "Apply Other Patches", "Apply NTSync Patch", "Apply Unicode Fix Patch",
          "Apply BBRv3", "Add Droidspaces support", "Disable Vendor / Kernel Modules",
          "Apply CVE-2026-43499 rtmutex fix", "Embed module_overlay payloads", "Apply BORE scheduler",
          "Add ADIOS I/O Scheduler"]
 EXTRA = ["Makefile", "include/linux/sched.h", "include/linux/mm_types.h", "kernel/sched/sched.h", "kernel/sched/ext.c",
          "kernel/module.c", "kernel/module/main.c", "drivers/regulator/Makefile", "fs/proc/task_mmu.c", "fs/proc/base.c",
          "fs/namei.c", "init/Kconfig", "kernel/sched/Makefile", "kernel/fork.c", "kernel/exit.c",
-         "include/net/af_unix.h", "modules.bzl", "build.config.constants", "arch/arm64/configs/gki_defconfig"]
+         "include/net/af_unix.h", "modules.bzl", "build.config.constants", "arch/arm64/configs/gki_defconfig",
+         "drivers/Makefile", "drivers/Kconfig", "security/selinux/Makefile", "include/linux", "arch/arm64/include"]
+SUSFS_BRANCH = {"5.10": "gki-android12-5.10", "5.15": "gki-android13-5.15", "6.1": "gki-android14-6.1",
+                "6.6": "gki-android15-6.6"}.get(KV, "gki-android16-6.12")
+GH = "https://github.com/"
 
 
 def touched():
     files = set(EXTRA)
-    for p in glob.glob(KP + "/**/*.patch", recursive=True):
+    for p in (glob.glob(KP + "/**/*.patch", recursive=True) + glob.glob(SRC + "/nm/hookless/patches/*.patch")
+              + [f"{SRC}/susfs/kernel_patches/50_add_susfs_in_{SUSFS_BRANCH}.patch"]):
         if "/next/" in p:
             continue
         for l in open(p, errors="replace"):
@@ -36,6 +43,27 @@ def touched():
             if m and m[1] != "/dev/null" and ".." not in m[1]:
                 files.add(re.sub(r"^common/", "", m[1]))
     return files
+
+
+def sources():
+    """The root manager and SUSFS at the builder's pins, and NoMount: one download for all trees."""
+    pins = json.load(open(B + "/.github/pins.json"))
+    for d, url, rev in (("ksu", GH + "KernelSU-Next/KernelSU-Next", pins["ksu"]["sha"]),
+                        ("susfs", "https://gitlab.com/simonpunk/susfs4ksu.git", pins["susfs"][SUSFS_BRANCH]),
+                        ("nm", GH + "Bouteillepleine/NoMount-Suite.git", "main")):
+        g = ["git", "-C", f"{SRC}/{d}"]
+        # the manager counts its commits, so it needs the history
+        depth = [] if d == "ksu" else ["--depth=1"]
+        sh(["git", "init", "-q", f"{SRC}/{d}"], WORK)
+        for i in range(4):
+            r = sh(g + ["fetch", "-q", *depth, url, rev], WORK)
+            if r.returncode == 0:
+                break
+            time.sleep(15 * (i + 1))
+        r = r if r.returncode else sh(g + ["checkout", "-q", "-B", "main", "FETCH_HEAD"], WORK)
+        if r.returncode:
+            sys.exit(f"::error::cannot fetch {url} at {rev}: {r.stderr[-300:]}")
+    return pins["ksu"]["sha"]
 
 
 def fleet():
@@ -105,10 +133,18 @@ def run(item):
                    OP_OS_VERSION=c["os_version"], OP_HMBIRD=str(c["hmbird"]).lower(), OP_OPT="false", OP_NTSYNC="true",
                    OP_UNICODE="true", OP_BBR3="true", OP_DS="true", OP_KABI_PIN=c.get("kabi_pin") or "",
                    OP_BLACKLIST_MODULES=c["blacklist_modules"], OP_RUST_BUILD=rust)
+        # the steps clone from GitHub, git answers from the copies above
+        env.update(OP_NMS="true", SUSFS_ON="true", NOMOUNT_REF=NM_REF, KSU_FOLDER=w + "/kernel_platform/KernelSU-Next",
+                   SUSFS_FOLDER=SRC + "/susfs", SUSFS_KERNEL_BRANCH=SUSFS_BRANCH, ARTIFACTS_FOLDER=w + "/tmp",
+                   GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0=f"url.{SRC}/ksu.insteadOf",
+                   GIT_CONFIG_VALUE_0=GH + "KernelSU-Next/KernelSU-Next", GIT_CONFIG_KEY_1=f"url.{SRC}/nm.insteadOf",
+                   GIT_CONFIG_VALUE_1=GH + "Bouteillepleine/NoMount-Suite.git")
+        sh(["git", "init", "-q"], w + "/kernel_platform")
         for f in ("genv", "gout", "gsum"):
             open(f"{w}/{f}", "w").close()
         val = {"inputs.enable_bore": "true", "inputs.bore_default_on": "true", "inputs.enable_adios": "true",
-               "env.KERNEL_VER": KV, "env.OP_RUST_BUILD": rust, "env.OP_MODEL": m}
+               "env.KERNEL_VER": KV, "env.OP_RUST_BUILD": rust, "env.OP_MODEL": m,
+               "env.OP_NMS": "true", "inputs.ksu_branch_or_hash": KSU_SHA}
         for n in STEPS:
             s = ACTION.get(n)
             if not s:
@@ -124,6 +160,9 @@ def run(item):
             r = sh(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", code], w, env=env)
             if n == "Apply CVE backports" and r.returncode == 0:
                 r = sh(["bash", kp + "/scripts/apply_fixes.sh"], w, env=env)
+            v = f"{kp}/scripts/verify_bore_{KV.replace('.', '')}.py"  # the builders run it on 6.12 and 6.18 only
+            if n == "Apply BORE scheduler" and r.returncode == 0 and os.path.exists(v):
+                r = sh(["python3", "-I", v, k], w, env=env)
             log.append(f"##### {n} rc={r.returncode}\n{r.stdout}\n{r.stderr}")
             for l in open(w + "/genv"):
                 if "=" in l:
@@ -145,7 +184,6 @@ def run(item):
     return not bad
 
 
-FILES = touched()
 ACTION = {re.sub(r"^[^A-Za-z]+", "", s.get("name", "")): s
           for s in yaml.safe_load(open(B + "/.github/actions/build-kernel/action.yml"))["runs"]["steps"] if "run" in s}
 # the builders' CVE step reads these names only
@@ -158,6 +196,11 @@ if os.path.exists(WORK):
 todo = fleet()
 if not todo:
     sys.exit(f"::error::the builder has no {KV} config")
+SRC = WORK + "/src"
+os.makedirs(SRC)
+KSU_SHA = sources()
+NM_REF = sh(["git", "rev-parse", "HEAD"], SRC + "/nm").stdout.strip()
+FILES = touched()
 print(f"{KV}: {len(todo)} trees, {len(FILES)} files each", flush=True)
 with ThreadPoolExecutor(int(os.environ.get("JOBS", 4))) as ex:
     ok = list(ex.map(run, todo.items()))
