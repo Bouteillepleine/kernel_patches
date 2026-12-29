@@ -1,0 +1,175 @@
+name: 🧪 verify SUSFS reconciliation on the KSU forks
+
+# The KernelSU forks live at moving refs, so this class of breakage arrives with
+# nothing of ours pushed.
+#
+# The builders' own drift tracker (nms-canary.yml, OnePlus-KsuNext_NMS issue 43)
+# watches those refs weekly, Sundays 05:20Z, and fires an OP15-6.12.81 canary
+# when one moves. Even daily it missed 2026-11-06: tiann/KernelSU#3969 reached
+# SukiSU-Ultra@main and KernelSU-Next@dev at 07:25Z, two hours after that day's
+# check, and 81 targets died at 09:49Z before the next one ran. A periodic
+# check of any kind leaves that window; this gate does not close it either.
+#
+# What it adds is precision, not earliness: the canary is a full build that says
+# only "red", while `shapes` names the fork, the field and the patch that will
+# reject, in seconds and with no toolchain. verify-hook-pathhide.yml cannot do
+# it -- it says nothing about a SUSFS build, by its own note at the
+# fix_selinux_seqno step.
+
+on:
+  schedule:
+    # weekly, Sundays after the builders' canary
+    - cron: '47 6 * * 0'
+  push:
+    branches: [main, ci/verify-patches]
+    paths:
+      - 'next/susfs_fix_patches/**'
+      - 'scripts/ksu_fork_shapes.tsv'
+      - 'scripts/verify_ksu_fork_shapes.py'
+      - 'scripts/susfs_enable_rules_c.expected'
+      - 'scripts/verify_susfs_enable_patch.py'
+      - 'scripts/fix_susfs_sulog.py'
+      - '.github/workflows/verify-susfs-ksu.yml'
+  pull_request:
+    paths:
+      - 'next/susfs_fix_patches/**'
+      - 'scripts/ksu_fork_shapes.tsv'
+      - 'scripts/verify_ksu_fork_shapes.py'
+      - 'scripts/susfs_enable_rules_c.expected'
+      - 'scripts/verify_susfs_enable_patch.py'
+      - 'scripts/fix_susfs_sulog.py'
+  workflow_dispatch:
+    inputs:
+      susfs_branch:
+        description: 'susfs4ksu branch to take the KSU-side enable patch from (it is byte-identical on every gki-* branch)'
+        required: false
+        default: 'gki-android16-6.12'
+
+concurrency:
+  group: verify-susfs-ksu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shapes:
+    name: rules.c shape vs what our reconciliations assume
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: KernelSU forks still have the shape we patch
+        run: python3 scripts/verify_ksu_fork_shapes.py
+
+      # The forks are not the only moving input. On 2026-11-06 the forks held
+      # still and susfs4ksu moved instead: 48b83803 absorbed tiann/KernelSU#3969
+      # into the enable patch itself at ~16:18Z, so it started doing work
+      # fix_rules.c.patch was already doing, two hunks collided, and all 81
+      # KernelSU-Next targets failed. The step above passed 19 minutes earlier.
+      - name: susfs4ksu's enable patch still rewrites rules.c the same way
+        if: always()
+        run: python3 scripts/verify_susfs_enable_patch.py
+
+  ksun-fixset:
+    name: KernelSU-Next enable patch + fix set reconcile cleanly
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Fetch KernelSU-Next and susfs4ksu
+        env:
+          SUSFS_BRANCH: ${{ github.event.inputs.susfs_branch || 'gki-android16-6.12' }}
+        run: |
+          set -euo pipefail
+          # into RUNNER_TEMP: this repo has its own ksu/ directory at the root
+          git clone --depth 1 -b dev https://github.com/KernelSU-Next/KernelSU-Next.git "$RUNNER_TEMP/ksu"
+          git clone --depth 1 -b "$SUSFS_BRANCH" https://gitlab.com/simonpunk/susfs4ksu.git "$RUNNER_TEMP/susfs"
+          echo "KSU_SHA=$(git -C "$RUNNER_TEMP/ksu" rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Apply the enable patch, then the fix set, exactly as the builder does
+        run: |
+          set -euo pipefail
+          SUSFS_KP="$RUNNER_TEMP/susfs/kernel_patches"
+          FIX_BASE="$GITHUB_WORKSPACE/next/susfs_fix_patches"
+
+          SUSVER="$(grep '#define SUSFS_VERSION' "$SUSFS_KP/include/linux/susfs.h" | awk -F'"' '{print $2}')"
+          [ -n "$SUSVER" ] || { echo "::error::could not read SUSFS_VERSION"; exit 1; }
+          # same selector as the builders: a set declaring the enable patch's sha256 wins
+          ENABLE_SHA="$(sha256sum "$SUSFS_KP/KernelSU/10_enable_susfs_for_ksu.patch" | cut -d' ' -f1)"
+          FIXSET=""
+          for cand in $(ls -1 "$FIX_BASE" | sort -rV); do
+            [ -f "$FIX_BASE/$cand/enable_patch.sha256" ] || continue
+            awk '{print $1}' "$FIX_BASE/$cand/enable_patch.sha256" | grep -qxF "$ENABLE_SHA" && { FIXSET="$cand"; break; }
+          done
+          if [ -z "$FIXSET" ]; then
+            for cand in $(ls -1 "$FIX_BASE" | sort -rV); do
+              [ "$(printf '%s\n%s\n' "${cand%%-*}" "$SUSVER" | sort -V | sed -n 1p)" = "${cand%%-*}" ] && { FIXSET="$cand"; break; }
+            done
+          fi
+          FIXDIR="$FIX_BASE/${FIXSET:-none}"
+          echo "KernelSU-Next @ $KSU_SHA   SUSFS $SUSVER   enable $ENABLE_SHA   fix set: next/susfs_fix_patches/$FIXSET"
+          [ -d "$FIXDIR" ] || { echo "::error::no fix set for SUSFS $SUSVER (present: $(ls "$FIX_BASE" | tr '\n' ' '))"; exit 1; }
+
+          cd "$RUNNER_TEMP/ksu"
+          patch -p1 --forward < "$SUSFS_KP/KernelSU/10_enable_susfs_for_ksu.patch" || true
+
+          rejects="$(find ./kernel -maxdepth 2 -name '*.rej' | sort)"
+          if [ -z "$rejects" ]; then
+            echo "-- the enable patch applied cleanly; no fix patches needed"
+          else
+            echo "-- rejected by the enable patch:"; echo "$rejects" | sed 's/^/     /'
+          fi
+          for rej in $rejects; do
+            base="$(basename "$rej" .rej)"
+            fix="$FIXDIR/fix_$base.patch"
+            if [ ! -f "$fix" ]; then
+              echo "::error::$base was rejected and fix_$base.patch is not in the $FIXSET fix set."
+              echo "::error::That is what the builders apply, so every target would fail here."
+              cat "$rej"
+              exit 1
+            fi
+            echo "-- fix_$base.patch"
+            patch -p1 --forward -F0 < "$fix"
+            rm -f "$rej"
+          done
+
+          if [ -n "$(find . -name '*.rej' -print -quit)" ]; then
+            echo "::error::.rej files remain after the fix set:"
+            find . -name '*.rej' -exec echo "=== {} ===" \; -exec cat {} \;
+            exit 1
+          fi
+
+      - name: Assert the reconciliation's post-conditions
+        run: |
+          set -euo pipefail
+          f="$RUNNER_TEMP/ksu/kernel/selinux/rules.c"
+          n="$(grep -c 'susfs_set_batch_sid();' "$f" || true)"
+          [ "$n" = 1 ] || { echo "::error::susfs_set_batch_sid() appears $n time(s) in rules.c, want 1 -- without it susfs_{zygote,ksu,init,priv_app}_sid stay 0 after every policy load and susfs_is_current_*_domain() answers for sid 0"; exit 1; }
+          # The bumps MUST be gone. susfs's enable patch rewrites reset_avc_cache()
+          # itself to a K&R no-arg definition that hardcodes selinux_status_update_policyload(0),
+          # so the argument our call sites still pass is silently discarded. Leave the
+          # bumps in and pol->latest_granting climbs while the status page does not:
+          # measured on an OP15 (CPH2747, 6.12.69) 2026-11-06 as status.policyload=1 vs
+          # access.avd.seqno=5, which DuckDetector reports as an app_zygote seqno split.
+          # Deleting them keeps both counters frozen and coherent, which measured Clean.
+          # grep -c exits 1 on zero matches, which under set -e would abort this step
+          # exactly when the assertion is SATISFIED. || true keeps the check meaningful.
+          b="$(grep -c 'latest_granting = old_pol->latest_granting + 1' "$f" || true)"
+          [ "$b" = 0 ] || { echo "::error::pol->latest_granting is still bumped $b time(s) in rules.c; susfs discards the seqno at the reset_avc_cache() definition, so the bumps desynchronise access.avd.seqno from status.policyload and open an app_zygote seqno split"; exit 1; }
+          echo "rules.c reconciled: 1 susfs_set_batch_sid() call, 0 latest_granting bumps"
+
+      - name: The su log fix fits, plain and with the uid 0 check
+        run: |
+          set -euo pipefail
+          c=kernel/feature/sucompat.c
+          for form in plain euid; do
+            t="$RUNNER_TEMP/sulog-$form"
+            mkdir -p "$t/kernel/feature"
+            cp "$RUNNER_TEMP/ksu/$c" "$t/$c"
+            if [ "$form" = euid ]; then
+              sed -i 's/ret = escape_with_root_profile();/ret = current_euid().val ? escape_with_root_profile() : 0;/' "$t/$c"
+              grep -q 'current_euid().val ? escape_with_root_profile() : 0;' "$t/$c" || { echo "::error::no escape call to change"; exit 1; }
+            fi
+            python3 scripts/fix_susfs_sulog.py "$t"
+            awk '/^int ksu_handle_execveat_sucompat\(/ {f=1} f && /capture_sucompat\(/ {c=NR} f && /ret = .*escape_with_root_profile\(\)/ {e=NR} f && /emit_pending\(/ {n++} f && /^}/ {ok = c && c < e && n == 2; exit} END {exit !ok}' "$t/$c" \
+              || { echo "::error::$form: the su log event is not taken before the escape"; exit 1; }
+            echo "$form: ok"
+          done

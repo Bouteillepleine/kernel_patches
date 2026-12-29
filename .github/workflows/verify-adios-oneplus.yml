@@ -1,0 +1,53 @@
+name: 🎯 verify ADIOS on the real OnePlus trees
+
+# The GKI KMI gate builds vanilla Google trees. The builders build OnePlus and
+# MediaTek trees, which backport block-layer changes on their own schedule:
+# OnePlus 6.12.23/6.12.38 still count sbitmap depth per word, and 5.x calls
+# ->limit_depth() before data->hctx is set. Neither shows up on vanilla GKI.
+#
+# For every common-kernel tree the builder manifests pin, this applies the
+# patch the builder would pick, checks that the hooks land where they belong,
+# and checks each version gate in block/adios.c against that tree's own
+# headers. No kernel is built; it takes a few minutes.
+
+on:
+  push:
+    paths:
+      - 'experimental/adios_ioscheduler_*.patch'
+      - 'scripts/verify_adios_oneplus.py'
+      - '.github/workflows/verify-adios-oneplus.yml'
+  pull_request:
+    paths:
+      - 'experimental/adios_ioscheduler_*.patch'
+      - 'scripts/verify_adios_oneplus.py'
+  workflow_dispatch:
+    inputs:
+      builder:
+        description: 'builder repo whose configs and manifests define the fleet'
+        required: false
+        default: 'Bouteillepleine/OnePlus-KsuNext_NMS'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      BUILDER: ${{ github.event.inputs.builder || 'Bouteillepleine/OnePlus-KsuNext_NMS' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: kp
+
+      - name: Fetch the builder's configs and manifests
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 --filter=blob:none --sparse "https://github.com/$BUILDER" builder
+          git -C builder sparse-checkout set configs manifests
+          echo "$BUILDER @ $(git -C builder rev-parse --short HEAD)"
+
+      - name: Check every pinned tree
+        run: |
+          python3 -I kp/scripts/verify_adios_oneplus.py \
+            --builder builder --patches kp/experimental --work "$RUNNER_TEMP/trees"
