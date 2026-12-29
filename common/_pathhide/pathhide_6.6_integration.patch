@@ -33,16 +33,17 @@
  		smap_gather_stats(vma, &mss, 0);
  		last_vma_end = vma->vm_end;
  
-@@ -1014,6 +1026,8 @@
+@@ -1014,6 +1026,9 @@
  
++			if (vma->vm_file && pathhide_match_file(vma->vm_file))
++				continue;
++
  			/* Case 1 and 2 above */
  			if (vma->vm_start >= last_vma_end) {
-+				if (vma->vm_file && pathhide_match_file(vma->vm_file))
-+					continue;
  				smap_gather_stats(vma, &mss, 0);
  				last_vma_end = vma->vm_end;
  				continue;
-@@ -2083,6 +2097,13 @@
+@@ -2083,6 +2098,13 @@
  	if (!mm)
  		return 0;
  
