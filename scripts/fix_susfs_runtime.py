@@ -258,12 +258,11 @@ def namei():
             r"\treturn \1;\n}\n", "may_create()", rx=True)
     s = s.replace(b, n)
     # "hidden/x" of a hidden file: a missing name answers ENOENT, not ENOTDIR
-    if not re.search(r"^PATCHLEVEL *= *18$", read(C + "/Makefile"), re.M):
-        b = body(s, "link_path_walk", "fs/namei.c")
-        n = sub(b, r"(if \(unlikely\(!d_can_lookup\(nd->path\.dentry\)\)\) \{\n(?:(?!^\t\t\}).)*?)(\t\t\treturn -ENOTDIR;\n)",
-                r"\1" + PATH_ON + "\t\t\tif (nd->path.dentry->d_inode &&\n\t\t\t\tsusfs_is_inode_sus_path(nd->path.dentry->d_inode))\n"
-                "\t\t\t\treturn -ENOENT;\n" + PATH_OFF + r"\2", "link_path_walk()", rx=True)
-        s = s.replace(b, n)
+    b = body(s, "link_path_walk", "fs/namei.c")
+    n = sub(b, r"(if \(unlikely\(!d_can_lookup\(nd->path\.dentry\)\)\) \{\n(?:(?!^\t\t\}).)*?)(\t\t\treturn -ENOTDIR;\n)",
+            r"\1" + PATH_ON + "\t\t\tif (nd->path.dentry->d_inode &&\n\t\t\t\tsusfs_is_inode_sus_path(nd->path.dentry->d_inode))\n"
+            "\t\t\t\treturn -ENOENT;\n" + PATH_OFF + r"\2", "link_path_walk()", rx=True)
+    s = s.replace(b, n)
     # 6.18 walks nd->pathname, and the redirect leaves it on the name it frees
     if re.search(r"^\tconst char \*pathname;$", s, re.M) and "= old_name;" in s:
         s = sub(s, "\t\tnd->name = old_name;\n", "\t\tnd->name = old_name;\n\t\tnd->pathname = old_name->name;\n", "path_openat()")
