@@ -638,7 +638,7 @@ new file mode 100644
 index 0000000..ab2e704
 --- /dev/null
 +++ b/net/ipv4/tcp_bbr3.c
-@@ -0,0 +1,2390 @@
+@@ -0,0 +1,2393 @@
 +/* BBR (Bottleneck Bandwidth and RTT) congestion control
 + *
 + * BBR is a model-based congestion control algorithm that aims for low queues,
@@ -2632,7 +2632,10 @@ index 0000000..ab2e704
 +		/* Fail closed: ctx alloc failed in bbr3_init(); behave as Reno
 +		 * instead of freezing cwnd. ssthresh/undo fall back to Reno too.
 +		 */
-+		tcp_reno_cong_avoid(sk, 0, rs->acked_sacked);
++		if (tcp_in_cwnd_reduction(sk))
++			tcp_snd_cwnd_set(tp, min(tcp_snd_cwnd(tp), tp->snd_ssthresh));
++		else
++			tcp_reno_cong_avoid(sk, 0, rs->acked_sacked);
 +		return;
 +	}
 +

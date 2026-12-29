@@ -393,7 +393,7 @@ new file mode 100644
 index 000000000..67564e908
 --- /dev/null
 +++ b/net/ipv4/tcp_bbr3.c
-@@ -0,0 +1,2388 @@
+@@ -0,0 +1,2391 @@
 +/* BBR (Bottleneck Bandwidth and RTT) congestion control
 + *
 + * BBR is a model-based congestion control algorithm that aims for low queues,
@@ -2388,12 +2388,15 @@ index 000000000..67564e908
 +		 * (rare, GFP_ATOMIC). Behave as Reno rather than leaving the
 +		 * flow with a frozen cwnd: real slow start / congestion
 +		 * avoidance, and the ssthresh/undo callbacks below fall back
-+		 * to their Reno counterparts for loss reaction. (PRR is not
-+		 * applied since .cong_control bypasses it — acceptable for
-+		 * this degraded path.) tcp_reno_* are exported, so this also
-+		 * works for CONFIG_TCP_CONG_BBR3=m.
++		 * to their Reno counterparts for loss reaction. PRR does not run
++		 * for a .cong_control module, so after a loss cwnd goes straight
++		 * to ssthresh. tcp_reno_* are exported, so this also works for
++		 * CONFIG_TCP_CONG_BBR3=m.
 +		 */
-+		tcp_reno_cong_avoid(sk, ack, rs->acked_sacked);
++		if (tcp_in_cwnd_reduction(sk))
++			tcp_snd_cwnd_set(tp, min(tcp_snd_cwnd(tp), tp->snd_ssthresh));
++		else
++			tcp_reno_cong_avoid(sk, ack, rs->acked_sacked);
 +		return;
 +	}
 +
