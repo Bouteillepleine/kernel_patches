@@ -1,0 +1,57 @@
+From 96e6653e8ca7d0446e82ff4170986314fd2fece2 Mon Sep 17 00:00:00 2001
+From: Daeho Jeong <daehojeong@google.com>
+Date: Thu, 15 Oct 2026 16:46:08 +0000
+Subject: [PATCH] ANDROID: f2fs: fix discard hang caused by aborting a
+ partially submitted discard command
+
+Commit 341526500eac ("ANDROID: f2fs: quiesce background threads during
+system suspend using PM notifier") added an f2fs_is_suspending() check
+inside the bio submission loop of __submit_discard_cmd().
+
+When a discard command spans more than max_discard_blocks, it is split
+into multiple bios. Every bio but the last marks dc->state as D_PARTIAL,
+and only the last one marks it as D_SUBMIT. If the suspending check
+breaks out of the loop after a partial bio has been submitted, dc->state
+stays D_PARTIAL forever. Then f2fs_submit_discard_endio() never moves the
+command to D_DONE nor calls complete_all(&dc->wait), because it only does
+so for D_SUBMIT commands, and issue_discard_thread() hangs in
+__wait_one_discard_bio() until khungtaskd panics.
+
+In addition, if the flag is set right after the check at the beginning of
+the function, the loop breaks out in the first iteration, leaving the
+command in D_PREP with di.len = 0 while its range is re-inserted into the
+discard tree.
+
+Remove the check inside the loop. The bios of a single discard command
+are submitted back to back, so the check does not help to avoid the
+suspend deadlock, and the remaining checks still stop issuing new discard
+commands while suspending.
+
+Fixes: 341526500eac ("ANDROID: f2fs: quiesce background threads during system suspend using PM notifier")
+Bug: 573676838
+Bug: 574618181
+Bug: 590269319
+Change-Id: I623f2b850f7a1398daddda31e5aefceb6549cdff
+Signed-off-by: Daeho Jeong <daehojeong@google.com>
+(cherry picked from commit 15b503d0be5cddcc1fe89166e5b15688ea20340a)
+---
+ fs/f2fs/segment.c | 3 ---
+ 1 file changed, 3 deletions(-)
+
+diff --git a/fs/f2fs/segment.c b/fs/f2fs/segment.c
+index cc5ce8c1a38d98ada61a721f09ba935d404188c5..2e0630de1fd7a617d1c67b017e8343dbc4dfe3dc 100644
+--- a/fs/f2fs/segment.c
++++ b/fs/f2fs/segment.c
+@@ -1335,9 +1335,6 @@ static int __submit_discard_cmd(struct f2fs_sb_info *sbi,
+ 		unsigned long flags;
+ 		bool last = true;
+ 
+-		if (f2fs_is_suspending(sbi))
+-			break;
+-
+ 		if (len > max_discard_blocks) {
+ 			len = max_discard_blocks;
+ 			last = false;
+-- 
+2.43.0
+

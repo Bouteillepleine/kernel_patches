@@ -1,0 +1,51 @@
+From 6bb56667cd5008a3cc339542e579e4060f9ef025 Mon Sep 17 00:00:00 2001
+From: Sandeep Dhavale <dhavale@google.com>
+Date: Wed, 2 Sep 2026 16:58:29 -0700
+Subject: [PATCH] ANDROID: FUSE: Clear inode after d_splice_alias() to prevent
+ double iput
+
+d_splice_alias() consumes the inode reference unconditionally on all
+exit paths. The conditional check after d_splice_alias() leaves the
+inode valid on the error path, which leads to a double iput() in the
+out label, causing a struct fuse_inode use-after-free (UAF).
+
+Set inode to NULL immediately after d_splice_alias() to prevent
+this double drop.
+
+Signed-off-by: Sandeep Dhavale <dhavale@google.com>
+Bug: 517377812
+Change-Id: I94a73ebc0d1f9d56f87aa250a25dd57f4b072f89
+(cherry picked from commit 8e7315ce7b798cd598e4680f70bcc35d4f3769dd)
+Signed-off-by: Lee Jones <joneslee@google.com>
+---
+ fs/fuse/backing.c | 6 ++----
+ 1 file changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/fs/fuse/backing.c b/fs/fuse/backing.c
+index 5db6fa7debc6..d6b23bef5180 100644
+--- a/fs/fuse/backing.c
++++ b/fs/fuse/backing.c
+@@ -264,12 +264,11 @@ int fuse_create_open_backing(
+ 	fuse_entry->bpf = NULL;
+ 
+ 	newent = d_splice_alias(inode, entry);
++	inode = NULL;
+ 	if (IS_ERR(newent)) {
+ 		err = PTR_ERR(newent);
+ 		goto out;
+ 	}
+-
+-	inode = NULL;
+ 	entry = newent ? newent : entry;
+ 	err = finish_open(file, entry, fuse_open_file_backing);
+ 
+@@ -1296,8 +1295,7 @@ struct dentry *fuse_lookup_finalize(struct fuse_bpf_args *fa, struct inode *dir,
+ 
+ 		get_fuse_inode(inode)->nodeid = feo->nodeid;
+ 		ret = d_splice_alias(inode, entry);
+-		if (!IS_ERR(ret))
+-			inode = NULL;
++		inode = NULL;
+ 	}
+ out:
+ 	iput(inode);

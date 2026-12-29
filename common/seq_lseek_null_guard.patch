@@ -1,0 +1,23 @@
+From: Bouteillepleine <76688492+Bouteillepleine@users.noreply.github.com>
+Subject: [PATCH] seq_file: seq_lseek: return -EINVAL without a seq_file
+
+OPlus oplus_bsp_dfr_last_boot_reason sets proc_lseek = seq_lseek on
+/proc/last_boot_reason and /proc/shutdown_recorder but never calls
+seq_open(), so an lseek() there dereferences NULL and panics.
+
+---
+ fs/seq_file.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+--- a/fs/seq_file.c
++++ b/fs/seq_file.c
+@@ -310,6 +310,9 @@
+ 	struct seq_file *m = file->private_data;
+ 	loff_t retval = -EINVAL;
+ 
++	if (unlikely(!m))
++		return -EINVAL;
++
+ 	mutex_lock(&m->lock);
+ 	switch (whence) {
+ 	case SEEK_CUR:

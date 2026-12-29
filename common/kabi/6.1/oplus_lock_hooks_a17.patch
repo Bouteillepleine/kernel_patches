@@ -1,0 +1,210 @@
+Subject: [PATCH] locking: add the A17 OnePlus lock hooks on 6.1 MediaTek
+
+Ace 5 Racing A17 oplus_locking_strategy.ko imports six lock hooks that
+the published OnePlus 6.1.157 MediaTek trees lack. Declarations, call
+sites and exports as in android14-6.1 .172, plus their tracepoint
+symbols in the oplus KMI symbol list.
+---
+diff --git a/android/abi_gki_aarch64_oplus b/android/abi_gki_aarch64_oplus
+index 5d4842e..315320c 100755
+--- a/android/abi_gki_aarch64_oplus
++++ b/android/abi_gki_aarch64_oplus
+@@ -141,6 +141,7 @@
+   __traceiter_android_rvh_rtmutex_force_update
+   __traceiter_android_vh_account_process_tick_gran
+   __traceiter_android_vh_account_task_time
++  __traceiter_android_vh_clear_curr_lazy
+   __traceiter_android_vh_do_futex
+   __traceiter_android_vh_exit_check
+   __traceiter_android_vh_exit_signal_whether_wake
+@@ -152,6 +153,10 @@
+   __traceiter_android_vh_futex_wake_this
+   __traceiter_android_vh_futex_wake_traverse_plist
+   __traceiter_android_vh_futex_wake_up_q_finish
++  __traceiter_android_vh_lock_delay_schedule
++  __traceiter_android_vh_lock_task_exit
++  __traceiter_android_vh_lock_task_fork
++  __traceiter_android_vh_mutex_wakeup_patch
+   __traceiter_android_vh_record_mutex_lock_starttime
+   __traceiter_android_vh_record_pcpu_rwsem_starttime
+   __traceiter_android_vh_percpu_rwsem_wq_add
+@@ -180,6 +185,7 @@
+   __traceiter_android_vh_binder_wait_for_work
+   __traceiter_android_vh_binder_detect_low_async_space
+   __traceiter_android_vh_cgroup_set_task
++  __traceiter_android_vh_rwsem_wakeup_patch
+   __traceiter_android_vh_sched_move_task
+   __traceiter_android_vh_reweight_entity
+   __traceiter_android_vh_check_folio_look_around_ref
+@@ -284,6 +290,12 @@
+   __tracepoint_android_vh_binder_wait_for_work
+   __tracepoint_android_vh_binder_detect_low_async_space
+   __tracepoint_android_vh_cgroup_set_task
++  __tracepoint_android_vh_clear_curr_lazy
++  __tracepoint_android_vh_lock_delay_schedule
++  __tracepoint_android_vh_lock_task_exit
++  __tracepoint_android_vh_lock_task_fork
++  __tracepoint_android_vh_mutex_wakeup_patch
++  __tracepoint_android_vh_rwsem_wakeup_patch
+   __tracepoint_android_vh_sched_move_task
+   __tracepoint_android_vh_reweight_entity
+   __tracepoint_android_vh_check_folio_look_around_ref
+diff --git a/drivers/android/vendor_hooks.c b/drivers/android/vendor_hooks.c
+index 2570354..f02def5 100755
+--- a/drivers/android/vendor_hooks.c
++++ b/drivers/android/vendor_hooks.c
+@@ -299,6 +299,12 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_alter_mutex_list_add);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mutex_unlock_slowpath);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_should_fault_around);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rwsem_wake_finish);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_clear_curr_lazy);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lock_delay_schedule);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lock_task_fork);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_lock_task_exit);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_mutex_wakeup_patch);
++EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_rwsem_wakeup_patch);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_tune_fault_around_bytes);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_adjust_alloc_flags);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(android_vh_adjust_kvmalloc_flags);
+diff --git a/include/trace/hooks/dtask.h b/include/trace/hooks/dtask.h
+index 08a1ba9..4c13c23 100755
+--- a/include/trace/hooks/dtask.h
++++ b/include/trace/hooks/dtask.h
+@@ -141,6 +141,25 @@ DECLARE_HOOK(android_vh_set_tsk_need_resched_lazy,
+ 	TP_PROTO(struct task_struct *p, struct rq *rq, int *need_lazy),
+ 	TP_ARGS(p, rq, need_lazy));
+ 
++DECLARE_HOOK(android_vh_mutex_wakeup_patch,
++	TP_PROTO(struct mutex *lock),
++	TP_ARGS(lock));
++
++DECLARE_HOOK(android_vh_clear_curr_lazy,
++	TP_PROTO(struct task_struct *tsk),
++	TP_ARGS(tsk));
++
++DECLARE_HOOK(android_vh_lock_delay_schedule,
++	TP_PROTO(struct task_struct *prev, int sched_mode, bool *ext_slice),
++	TP_ARGS(prev, sched_mode, ext_slice));
++
++DECLARE_HOOK(android_vh_lock_task_fork,
++	TP_PROTO(struct task_struct *p),
++	TP_ARGS(p));
++
++DECLARE_HOOK(android_vh_lock_task_exit,
++	TP_PROTO(struct task_struct *p),
++	TP_ARGS(p));
+ #endif /* _TRACE_HOOK_DTASK_H */
+ 
+ /* This part must be outside protection */
+diff --git a/include/trace/hooks/rwsem.h b/include/trace/hooks/rwsem.h
+index 1e2257c..09d6531 100644
+--- a/include/trace/hooks/rwsem.h
++++ b/include/trace/hooks/rwsem.h
+@@ -28,6 +28,9 @@ DECLARE_HOOK(android_vh_alter_rwsem_list_add,
+ DECLARE_HOOK(android_vh_rwsem_wake_finish,
+ 	TP_PROTO(struct rw_semaphore *sem),
+ 	TP_ARGS(sem));
++DECLARE_HOOK(android_vh_rwsem_wakeup_patch,
++	TP_PROTO(struct rw_semaphore *sem),
++	TP_ARGS(sem));
+ DECLARE_HOOK(android_vh_rwsem_direct_rsteal,
+ 	TP_PROTO(struct rw_semaphore *sem, bool *steal),
+ 	TP_ARGS(sem, steal));
+diff --git a/kernel/exit.c b/kernel/exit.c
+index c687a4d..88e5bea 100644
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -835,6 +835,7 @@ void __noreturn do_exit(long code)
+ 	/* sync mm's RSS info before statistics gathering */
+ 	if (tsk->mm)
+ 		sync_mm_rss(tsk->mm);
++	trace_android_vh_lock_task_exit(tsk);
+ 	acct_update_integrals(tsk);
+ 	group_dead = atomic_dec_and_test(&tsk->signal->live);
+ 	if (group_dead) {
+diff --git a/kernel/fork.c b/kernel/fork.c
+index f52853a..1f33e61 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -115,6 +115,7 @@
+ 
+ #undef CREATE_TRACE_POINTS
+ #include <trace/hooks/sched.h>
++#include <trace/hooks/dtask.h>
+ /*
+  * Minimum number of threads to boot the kernel
+  */
+@@ -1186,6 +1187,7 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
+ 	setup_thread_stack(tsk, orig);
+ 	clear_user_return_notifier(tsk);
+ 	clear_tsk_need_resched(tsk);
++	trace_android_vh_clear_curr_lazy(tsk);
+ 	set_task_stack_end_magic(tsk);
+ 	clear_syscall_work_syscall_user_dispatch(tsk);
+ 
+@@ -2835,6 +2837,7 @@ static __latent_entropy struct task_struct *copy_process(
+ 	trace_task_newtask(p, clone_flags);
+ 	uprobe_copy_process(p, clone_flags);
+ 
++	trace_android_vh_lock_task_fork(p);
+ 	copy_oom_score_adj(clone_flags, p);
+ 
+ 	return p;
+diff --git a/kernel/locking/mutex.c b/kernel/locking/mutex.c
+index 696cc9c..2e448bd 100755
+--- a/kernel/locking/mutex.c
++++ b/kernel/locking/mutex.c
+@@ -987,6 +987,8 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
+ 
+ 	wake_up_q(&wake_q);
+ 	trace_android_vh_mutex_unlock_slowpath(lock);
++
++	trace_android_vh_mutex_wakeup_patch(lock);
+ }
+ 
+ #ifndef CONFIG_DEBUG_LOCK_ALLOC
+diff --git a/kernel/locking/rwsem.c b/kernel/locking/rwsem.c
+index db84d21..511eab4 100755
+--- a/kernel/locking/rwsem.c
++++ b/kernel/locking/rwsem.c
+@@ -1302,6 +1302,8 @@ static struct rw_semaphore *rwsem_wake(struct rw_semaphore *sem)
+ 	raw_spin_unlock_irqrestore(&sem->wait_lock, flags);
+ 	wake_up_q(&wake_q);
+ 
++	trace_android_vh_rwsem_wakeup_patch(sem);
++
+ 	return sem;
+ }
+ 
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 5fcd7e9..4e3f6be 100755
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -6886,6 +6886,7 @@ static void __sched notrace __schedule(unsigned int sched_mode)
+ 	struct rq_flags rf;
+ 	struct rq *rq;
+ 	int cpu;
++	bool skip_schedule = false;
+ 
+ 	cpu = smp_processor_id();
+ 	rq = cpu_rq(cpu);
+@@ -6893,6 +6894,11 @@ static void __sched notrace __schedule(unsigned int sched_mode)
+ 
+ 	schedule_debug(prev, !!sched_mode);
+ 
++	trace_android_vh_lock_delay_schedule(prev, sched_mode, &skip_schedule);
++
++	if (skip_schedule)
++		return;
++
+ 	if (sched_feat(HRTICK) || sched_feat(HRTICK_DL))
+ 		hrtick_clear(rq);
+ 
+@@ -6964,6 +6970,7 @@ static void __sched notrace __schedule(unsigned int sched_mode)
+ 	next = pick_next_task(rq, prev, &rf);
+ 	clear_tsk_need_resched(prev);
+ 	clear_preempt_need_resched();
++	trace_android_vh_clear_curr_lazy(prev);
+ #ifdef CONFIG_SCHED_DEBUG
+ 	rq->last_seen_need_resched_ns = 0;
+ #endif

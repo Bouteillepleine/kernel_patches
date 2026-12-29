@@ -1,0 +1,22 @@
+From: Bouteillepleine <76688492+Bouteillepleine@users.noreply.github.com>
+Subject: [PATCH] timekeeping: warn once when ktime_get() runs while suspended
+
+OPlus oplus_powermodel calls ktime_get() from the qcom_lpm cluster
+power-off notifier after tick_freeze() suspended timekeeping, so every
+s2idle entry prints 5-10 full WARN splats and floods the log buffer.
+
+---
+ kernel/time/timekeeping.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+--- a/kernel/time/timekeeping.c
++++ b/kernel/time/timekeeping.c
+@@ -744,7 +744,7 @@ ktime_t ktime_get(void)
+ 	ktime_t base;
+ 	u64 nsecs;
+ 
+-	WARN_ON(timekeeping_suspended);
++	WARN_ON_ONCE(timekeeping_suspended);
+ 
+ 	do {
+ 		seq = read_seqcount_begin(&tk_core.seq);

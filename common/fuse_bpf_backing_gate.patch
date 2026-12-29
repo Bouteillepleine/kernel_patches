@@ -1,0 +1,52 @@
+From: Kevin Athey
+Subject: ANDROID: fuse-bpf: gate backing file lookup on connection attributes
+
+[ from ANDROID commit 2a6719a1c, cut down to the gate so that it fits 5.15 to
+  6.12. Without it an app can read files that system_server has open. ]
+---
+diff --git a/fs/fuse/dev.c b/fs/fuse/dev.c
+--- a/fs/fuse/dev.c
++++ b/fs/fuse/dev.c
+@@ -472,6 +472,14 @@
+ 			args->in_args[0].size = FUSE_COMPAT_MKNOD_IN_SIZE;
+ 			break;
+ 		}
++	}
++
++	/* No fuse-bpf reply from this server: a longer one is refused. */
++	if ((args->opcode == FUSE_LOOKUP ||
++	     args->opcode == (FUSE_LOOKUP | FUSE_POSTFILTER)) &&
++	    args->out_numargs > 1 && !fuse_bpf_backing_allowed(fc)) {
++		args->out_argvar = false;
++		args->out_args[1].size = 0;
+ 	}
+ }
+ 
+diff --git a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -2123,6 +2123,24 @@
+ 	fer;								\
+ })
+ 
++/*
++ * The backing fd in a lookup reply is opened in the process that writes the
++ * reply. For AppFuse that is system_server, passing on what an app wrote.
++ * AppFuse mounts with default_permissions and minor <= 15, MediaProvider
++ * without it and with minor >= 31.
++ */
++static inline bool fuse_bpf_backing_allowed(const struct fuse_conn *fc)
++{
++	return !fc->default_permissions && fc->minor >= 31;
++}
++
++#else /* CONFIG_FUSE_BPF */
++
++static inline bool fuse_bpf_backing_allowed(const struct fuse_conn *fc)
++{
++	return false;
++}
++
+ #endif /* CONFIG_FUSE_BPF */
+ 
+ #endif /* _FS_FUSE_I_H */
