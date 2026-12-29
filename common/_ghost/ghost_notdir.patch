@@ -1,6 +1,21 @@
 --- a/fs/namei.c
 +++ b/fs/namei.c
-@@ -2593,8 +2593,15 @@ static int path_lookupat(struct nameidat
+@@ -2388,8 +2388,14 @@ static int link_path_walk(const char *na
+ 			if (nd->flags & LOOKUP_RCU) {
+ 				if (!try_to_unlazy(nd))
+ 					return -ECHILD;
+ 			}
++			{
++				extern bool ghost_hidden_path(const struct path *gp);
++
++				if (ghost_hidden_path(&nd->path))
++					return -ENOENT;
++			}
+ 			return -ENOTDIR;
+ 		}
+ 	}
+ }
+@@ -2593,8 +2599,15 @@ static int path_lookupat(struct nameidat
  		*path = nd->path;
  		nd->path.mnt = NULL;
  		nd->path.dentry = NULL;
@@ -16,7 +31,7 @@
  	return err;
  }
  
-@@ -2631,8 +2638,15 @@ static int path_parentat(struct nameidat
+@@ -2631,8 +2644,15 @@ static int path_parentat(struct nameidat
  		*parent = nd->path;
  		nd->path.mnt = NULL;
  		nd->path.dentry = NULL;
@@ -32,7 +47,7 @@
  	return err;
  }
  
-@@ -3753,10 +3767,15 @@ static int do_open(struct nameidata *nd,
+@@ -3753,10 +3773,15 @@ static int do_open(struct nameidata *nd,
  					     d_backing_inode(nd->path.dentry));
  		if (unlikely(error))
  			return error;

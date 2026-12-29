@@ -1044,7 +1044,7 @@ verify_ghost() {
     [ -f "$d/fs/proc/ghost.c" ] || die "_ghost: fs/proc/ghost.c missing"
     [ -f "$d/fs/proc/ghost.h" ] || die "_ghost: fs/proc/ghost.h missing"
     objy "$d/fs/proc/Makefile" 'ghost.o' "_ghost"
-    for f in path_lookupat path_parentat filename_create; do
+    for f in link_path_walk path_lookupat path_parentat filename_create; do
         calls "$d/fs/namei.c" "$f" ghost_hidden_path 1
     done
     # The old name, then the new one; 6.18 checks the new name per flag.
