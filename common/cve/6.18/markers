@@ -1,0 +1,3 @@
+# patch|file|fixed (skip if regex found)|requires (n/a if regex absent) -- consulted only when no variant applies
+0015-CVE-2026-64560|kernel/time/posix-cpu-timers.c|fixed|^static struct task_struct \*timer_lock_sighand\(
+0012-CVE-2026-64469|drivers/android/binder.c|fixed|^\ttarget_proc = t->to_proc;$
