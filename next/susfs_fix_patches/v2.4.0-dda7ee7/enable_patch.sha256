@@ -1,0 +1,4 @@
+# sha256 of kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch this set fits.
+# Split from v2.4.0-d76cbfa: susfs caught up with tiann #4128, #4129 and #4141, and one
+# sepolicy.c hunk now lands in the wrong function on KernelSU Next. fix_rules.c.patch moves it.
+22707a1ed3426f2baead0b7cdf8e1cc44079c82544b2c0cfcd4d3d4baf04517e  # susfs 2026-12-29, the same on all five gki-* branches
