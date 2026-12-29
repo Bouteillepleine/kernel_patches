@@ -103,7 +103,7 @@ def main():
     ap.add_argument("patches", nargs="+")
     args = ap.parse_args()
 
-    bad = 0
+    bad = seen_any = 0
     for patch in args.patches:
         name = os.path.basename(patch)
         hs = list(hunks(patch, want_added=True))
@@ -125,6 +125,7 @@ def main():
                 counts.append((v, len(re.findall("^(?=%s)" % re.escape(pre), body, re.M))))
             if not counts:
                 continue
+            seen_any = 1
             amb = [(v, c) for v, c in counts if c > 1]
             if not amb:
                 if not args.quiet:
@@ -166,6 +167,9 @@ def main():
                   f"until it is unique, or -- if the sites really are "
                   f"interchangeable -- give every one of them an identical hunk.")
             bad = 1
+    if not seen_any:
+        print("::error::no patch touches a file under %s, nothing was checked" % args.trees)
+        return 1
     if bad:
         print("::error::at least one hunk has an ambiguous pre-image", file=sys.stderr)
     return bad

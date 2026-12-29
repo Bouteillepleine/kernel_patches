@@ -273,6 +273,9 @@ def main():
         shutil.rmtree(work, ignore_errors=True)
 
     print("cross-applied %d (patch, file, version) pairs" % pairs)
+    if not pairs:
+        print("::error::nothing was checked, look at --trees and --susfs")
+        return 1
     for v, fname in sorted(skipped_missing):
         print("  note: %s not in trees/%s, not checked" % (fname, v))
 
