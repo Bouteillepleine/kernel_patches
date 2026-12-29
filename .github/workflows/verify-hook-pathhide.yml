@@ -92,7 +92,8 @@ on:
     inputs:
       version:
         description: 'single android<A>-<K> to run (blank = all 5)'
-        required: false
+        type: choice
+        options: ['', android12-5.10, android13-5.15, android14-6.1, android15-6.6, android16-6.12]
         default: ''
       builder:
         description: 'builder repo holding the manifests'
@@ -110,7 +111,7 @@ permissions:
 # push matters more here than on a cheap workflow. Never cancel a manual dispatch
 # (group is per-ref, and a dispatch is usually someone watching a specific tree).
 concurrency:
-  group: verify-hook-pathhide-${{ github.ref }}
+  group: verify-hook-pathhide-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 env:
@@ -852,11 +853,20 @@ jobs:
         run: |
           set -e
           mkdir -p tree
+          get() {  # url rev dir; -b takes no sha
+            if [[ "$2" =~ ^[0-9a-f]{40}$ ]]; then
+              git init -q "$3"
+              git -C "$3" fetch -q --depth=1 "$1" "$2"
+              git -C "$3" checkout -q FETCH_HEAD
+            else
+              git clone --depth=1 -b "$2" "$1" "$3"
+            fi
+          }
           if [ -n "${{ steps.src.outputs.durl }}" ]; then
-            git clone --depth=1 -b "${{ steps.src.outputs.drev }}" "${{ steps.src.outputs.durl }}" tree
+            get "${{ steps.src.outputs.durl }}" "${{ steps.src.outputs.drev }}" tree
           fi
           mkdir -p tree/kernel_platform
-          git clone --depth=1 -b "${{ steps.src.outputs.crev }}" "${{ steps.src.outputs.curl_ }}" tree/kernel_platform/common
+          get "${{ steps.src.outputs.curl_ }}" "${{ steps.src.outputs.crev }}" tree/kernel_platform/common
           # MediaTek trees target ../../vendor, Qualcomm ../../../vendor; bridge the shallow form.
           ln -sfn ../vendor tree/kernel_platform/vendor
           K="$PWD/tree/kernel_platform/common"
