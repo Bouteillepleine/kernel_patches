@@ -296,7 +296,7 @@ do_apply() { # do_apply <reconciled-patch>
 }
 
 do_verify() {
-    local tm=fs/proc/task_mmu.c before SUSVER SH SL
+    local tm=fs/proc/task_mmu.c before SUSVER SH SL f n=0
 
     # OPEN_REDIRECT calls VMA_PAD_START() and __fold_filemap_fixup_entry(), which
     # only exist on GKI branches carrying Google's page-size-migration work.
@@ -375,9 +375,13 @@ do_verify() {
     # Every guard in the function it belongs to -- the symbol checks below prove a
     # hunk was not DROPPED, and cannot see one that was placed in the wrong body.
     python3 -I "$GUARDS" .
-    for sym in SUSFS_IS_INODE_SUS_MAP susfs_is_current_proc_umounted_app; do
-        grep -rqs "$sym" fs include/linux || die "$sym never reached the tree"
-    done
+    # The symbols are in SUSFS's own files too, so ask each file its patch edits.
+    while read -r f; do
+        case "$KERNEL_VER $f" in "6.18 security/selinux/selinuxfs.c") continue ;; esac
+        grep -qsi susfs "$f" || die "$f has none of the SUSFS edits"
+        n=$((n + 1))
+    done < <(awk '/^\+\+\+ b\//{f=substr($2,3)} /^@@/&&f{print f; f=""}' "$SRC_PATCH")
+    [ "$n" -ge 10 ] || die "read only $n file names from $SRC_PATCH"
     grep -q 'obj-$(CONFIG_KSU_SUSFS) += susfs.o' fs/Makefile || die "fs/Makefile does not build susfs.o"
     grep -q 'susfs_init[[:space:]]*();' "$KSU_FOLDER/kernel/core/init.c" || die "susfs_init() is not called from the KSU tree"
     if awk '/^enum clear_refs_types \{/{f=1} f&&/CONFIG_KSU_SUSFS/{bad=1} f&&/^\};/{f=0} END{exit !bad}' "$tm"; then

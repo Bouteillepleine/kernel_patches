@@ -178,7 +178,9 @@ def main():
                           or 'no function at all'))
     for line in bad:
         print('::error::apply_susfs: ' + line)
-    if bad:
+    if not checked and not bad:
+        print('::error::apply_susfs: no guard site was found in ' + root)
+    if bad or not checked:
         return 1
     print('   %d guard site(s) verified in-function' % checked)
     return 0

@@ -1467,6 +1467,10 @@ do_postsusfs() {
     echo "::endgroup::"
     python3 -I "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/fix_susfs_runtime.py" "$COMMON_KERNEL_FOLDER" "${KSU_FOLDER:-}" ||
         die "postsusfs: the SUSFS repairs did not fit"
+    # apply_susfs_kernel.sh leaves this out on 6.18, where some managers still patch the file after it.
+    [ ! -f "$COMMON_KERNEL_FOLDER/fs/susfs.c" ] || [ ! -f "${KSU_FOLDER:-}/kernel/feature/sucompat.c" ] ||
+        python3 -I "$BOUTEILLE_KERNEL_PATCHES_FOLDER/scripts/fix_susfs_sulog.py" "$KSU_FOLDER" ||
+        die "postsusfs: could not repair the su log"
 }
 
 do_hook() {
