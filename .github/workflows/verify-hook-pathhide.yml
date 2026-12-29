@@ -681,9 +681,10 @@ jobs:
           done
           n=$(grep -c 'ghost_hidden_path' fs/xattr.c)
           [ "$n" -eq 8 ] || { echo "::error::_ghost: fs/xattr.c has $n ghost_hidden_path references, expected 8 (one extern + one call per wrapper)"; exit 1; }
-          if awk '/^int do_renameat2/,/^}/' fs/namei.c | grep -q 'ghost_hidden_path'; then
-            echo "::error::_ghost: the create guard landed in do_renameat2() instead of filename_create()"; exit 1
-          fi
+          seg="$(awk '/^int do_renameat2/,/^}/' fs/namei.c)"
+          case "$seg" in *ghost_hidden_path*)
+            echo "::error::_ghost: the create guard landed in do_renameat2() instead of filename_create()"; exit 1 ;;
+          esac
           # The concealed-uid swap, in all four syscalls and ahead of find_user():
           # behind it, a concealed uid that owns tasks pays a lookup an idle one skips.
           for w in kernel/sys.c:setpriority kernel/sys.c:getpriority block/ioprio.c:ioprio_set block/ioprio.c:ioprio_get; do

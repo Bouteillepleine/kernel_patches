@@ -679,7 +679,8 @@ verify_selinuxfs_poison() {
 
 verify_hook() {
     local d="$COMMON_KERNEL_FOLDER"
-    has "$d/security/selinux/selinuxfs.c" 'sel_hidden_bytes' "_hook: selinuxfs.c reply filter missing"
+    infn "$d/security/selinux/selinuxfs.c" '^static ssize_t selinux_transaction_write' 'sel_hidden_bytes(' \
+        "_hook: selinuxfs.c reply filter missing"
     # Runs before the setprocattr branches below, not inside them: those return
     # early on a tree where SUSFS reduced selinux_hide.c to a shell, and these
     # write handlers are a separate entry point that is still standing when they
@@ -1103,9 +1104,10 @@ verify_ghost() {
     infn "$d/fs/namei.c" '^int do_renameat2' 'struct path gpath = { .mnt = old_path.mnt, .dentry = old_dentry }'         "_ghost: the rename(2) source guard is not inside do_renameat2() -- a hidden source renames like any other file, which both answers where an absent one says ENOENT and moves the object out of the path that hides it"
     infn "$d/fs/namei.c" '^int do_renameat2' 'struct path gnew = { .mnt = new_path.mnt' \
         "_ghost: the rename(2) target guard is not inside do_renameat2() -- RENAME_NOREPLACE and RENAME_EXCHANGE onto a hidden name answer EEXIST and EACCES where an absent one answers EACCES and ENOENT"
-    if awk '/^int do_renameat2/,/^}/' "$d/fs/namei.c" | grep -q 'err2'; then
-        die "_ghost: the create guard landed in do_renameat2, not filename_create. The rename guard belongs there; the err2/-EACCES one does not."
-    fi
+    seg="$(awk '/^int do_renameat2/,/^}/' "$d/fs/namei.c")"
+    case "$seg" in
+    *err2*) die "_ghost: the create guard landed in do_renameat2, not filename_create. The rename guard belongs there; the err2/-EACCES one does not." ;;
+    esac
     # (There is deliberately no "must NOT be in path_parentat" check any more.
     # There used to be: the first fix for the ambiguous pre-image pinned the
     # guard to path_lookupat() and asserted it was nowhere else. That was half
