@@ -21,6 +21,10 @@ ACTION = {re.sub(r"^[^A-Za-z]+", "", s.get("name", "")): s
 MANAGERS = [("Add KernelSU Next", ["Fix KSU SELinux symbol calls under CFI"], GH + "KernelSU-Next/KernelSU-Next", "KernelSU-Next"),
             ("Add SukiSU", [], "https://codeberg.org/shirkneko/SukiSU", "KernelSU"),
             ("Add BakaSU", [], GH + "Baka-SU/BakaSU", "KernelSU")]
+# SukiSU's other homes for when Codeberg is down, in the builder's order, with a limit in seconds:
+# its own server does not answer GitHub's runners
+BACKUPS = {"https://codeberg.org/shirkneko/SukiSU": [("https://git.nya.shirkneko.top:20003/shirkneko/SukiSU", 60),
+                                                     (GH + "SukiSU-Nova/SukiSU-Nova", 600)]}
 ADD, OWN, KSU_URL, KSU_DIR = next((m for m in MANAGERS if m[0] in ACTION), MANAGERS[0])
 HIDING = [ADD, *OWN, "Apply NoMount (hookless) Patch", "Record NoMount Version", "Verify NoMount stack", "Apply SUSFS",
           "Keep app seccomp filters when KSU grants root"]
@@ -55,6 +59,8 @@ def touched():
 def sources():
     """The root manager and SUSFS at the builder's pins, and NoMount: one download for all trees."""
     pins = json.load(open(B + "/.github/pins.json"))
+    # a server that hangs is dropped after a minute, as in the builder
+    os.environ.update(GIT_HTTP_LOW_SPEED_LIMIT="1000", GIT_HTTP_LOW_SPEED_TIME="60")
     for d, url, rev in (("ksu", KSU_URL, pins["ksu"]["sha"]),
                         ("susfs", "https://gitlab.com/simonpunk/susfs4ksu.git", pins["susfs"][SUSFS_BRANCH]),
                         ("nm", GH + "Bouteillepleine/NoMount-Suite.git", "main")):
@@ -63,8 +69,13 @@ def sources():
         depth = [] if d == "ksu" else ["--depth=1"]
         sh(["git", "init", "-q", f"{SRC}/{d}"], WORK)
         for i in range(4):
-            r = sh(g + ["fetch", "-q", *depth, url, rev], WORK)
+            for u, limit in [(url, 600), *BACKUPS.get(url, [])]:
+                r = sh(["timeout", str(limit), *g, "fetch", "-q", *depth, u, rev], WORK)
+                if r.returncode == 0:
+                    break
+                print(f"::warning::cannot fetch {u}: {' '.join(r.stderr[-200:].split()) or 'no answer'}", flush=True)
             if r.returncode == 0:
+                print(f"{d} from {u}", flush=True)
                 break
             time.sleep(15 * (i + 1))
         r = r if r.returncode else sh(g + ["checkout", "-q", "-B", "main", "FETCH_HEAD"], WORK)
