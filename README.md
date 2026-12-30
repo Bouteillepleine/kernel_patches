@@ -2,6 +2,8 @@
 
 Patches and helper scripts for the NoMount OnePlus kernel builders. The builders clone `main` at build time (or the ref given in `patches_ref`), so a change here is live on the next build.
 
+If these patches help you build your kernel, a ⭐ star on this repo helps other people find them. Telling a friend helps too. Thank you!
+
 ## Layout
 
 | Path | What |
