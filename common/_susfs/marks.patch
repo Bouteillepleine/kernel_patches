@@ -400,7 +400,7 @@
  			path_put(&path);
  		}
  	}
-@@ -360,44 +562,95 @@
+@@ -360,48 +562,99 @@
  
  bool susfs_is_uid_allowed_for_sus_path(uid_t uid);
  
@@ -411,10 +411,14 @@
 -	struct fuse_inode *fi = NULL;
 +	uid_t uid = kuid.val % 100000;
  
--	if (uid < 10000) {
-+	if (uid < 10000)
+-	// Make sure we target for user apps only.
+ 	if (uid < 10000)
  		return false;
--	}
+ 
+-	// Make sure root allowed apps can always see the sus paths.
++	/* no seccomp filter: an app with root, it sees everything */
+ 	if (!current->seccomp.mode)
+ 		return false;
  
 -	if (!inode->i_mapping) {
 -		SUSFS_LOGE("inode->i_mapping is NULL\n");
@@ -467,7 +471,7 @@
 +	struct susfs_mark *m;
 +	bool found = false, same_name = false, is_owner = false;
 +
-+	if (uid < 10000 || !static_branch_unlikely(&susfs_has_marks))
++	if (uid < 10000 || !current->seccomp.mode || !static_branch_unlikely(&susfs_has_marks))
 +		return false;
 +
 +	rcu_read_lock();
@@ -523,7 +527,7 @@
  }
  
  /*****************************************/
-@@ -908,7 +1161,9 @@
+@@ -912,7 +1165,9 @@
  		if (err)
  			goto out_path_put_path;
  
@@ -534,7 +538,7 @@
  		SUSFS_LOGI("marked AS_FLAGS_SUS_KSTAT on pathname: '%s', is_fuse: %d, fi->inode.i_sb->s_dev: %u, fi->nodeid: %llu, fi->inode.i_ino: %lu, fi->inode.i_mapping->flags: 0x%lx, spoofed_mnt_id: '%d'\n",
  					target_pathname, new_entry->is_fuse, fi->inode.i_sb->s_dev, fi->nodeid, fi->inode.i_ino, fi->inode.i_mapping->flags, new_entry->spoofed_mnt_id);
  		goto out_path_put_path;
-@@ -929,7 +1184,9 @@
+@@ -933,7 +1188,9 @@
  	if (err)
  		goto out_path_put_path;
  
@@ -545,7 +549,7 @@
  	SUSFS_LOGI("marked AS_FLAGS_SUS_KSTAT on pathname: '%s', is_fuse: %d, inode->i_sb->s_dev: %u,  inode->i_ino: %lu, inode->i_mapping->flags: 0x%lx, spoofed_mnt_id: '%d'\n",
  				target_pathname, new_entry->is_fuse, inode->i_sb->s_dev, inode->i_ino, inode->i_mapping->flags, new_entry->spoofed_mnt_id);
  
-@@ -1117,7 +1374,7 @@
+@@ -1121,7 +1378,7 @@
  			SUSFS_LOGE("fi || fi->inode.i_mapping is NULL\n");
  			return false;
  		}
@@ -554,7 +558,7 @@
  			*out_is_fuse = true;
  			return true;
  		}
-@@ -1127,7 +1384,7 @@
+@@ -1131,7 +1388,7 @@
  		SUSFS_LOGE("inode->i_mapping is NULL\n");
  		return false;
  	}
@@ -563,7 +567,7 @@
  		return true;
  	return false;
  }
-@@ -1158,10 +1415,11 @@
+@@ -1162,10 +1419,11 @@
  out_spoof_kstat:
  	rcu_read_lock();
  	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {
@@ -577,7 +581,7 @@
  					target_ino, target_dev);
  			if (entry->info.flags & KSTAT_SPOOF_INO)
  				stat->ino = entry->info.spoofed_ino;
-@@ -1187,9 +1445,6 @@
+@@ -1191,9 +1449,6 @@
  				stat->blksize = entry->info.spoofed_blksize;
  			if (entry->info.flags & KSTAT_SPOOF_BLOCKS)
  				stat->blocks = entry->info.spoofed_blocks;
@@ -587,7 +591,7 @@
  			rcu_read_unlock();
  			return;
  		}
-@@ -1227,10 +1482,11 @@
+@@ -1231,10 +1486,11 @@
  out_spoof_kstat:
  	rcu_read_lock();
  	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {
@@ -601,7 +605,7 @@
  			*out_dev = entry->info.spoofed_dev;
  			*out_ino = entry->info.spoofed_ino;
  			rcu_read_unlock();
-@@ -1249,9 +1505,10 @@
+@@ -1253,9 +1509,10 @@
  
  	rcu_read_lock();
  	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_inode->i_ino) {
@@ -614,7 +618,7 @@
  			memcpy(buf, &entry->spoofed_kstatfs, sizeof(struct kstatfs));
  			rcu_read_unlock();
  			return 0;
-@@ -1266,9 +1523,10 @@
+@@ -1270,9 +1527,10 @@
  
  	rcu_read_lock();
  	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {
@@ -627,7 +631,7 @@
  			*out_target_ino = entry->info.spoofed_ino;
  			*out_target_dev = entry->info.spoofed_dev;
  			rcu_read_unlock();
-@@ -1283,10 +1541,10 @@
+@@ -1287,10 +1545,10 @@
  
  	rcu_read_lock();
  	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {
@@ -641,7 +645,7 @@
  			*out_target_ino = entry->info.spoofed_ino;
  			rcu_read_unlock();
  			return;
-@@ -1533,6 +1791,16 @@
+@@ -1537,6 +1795,16 @@
  		goto out_path_put_target_path;
  	}
  
@@ -658,7 +662,7 @@
  	new_entry_target->target_ino = target_inode->i_ino;
  	new_entry_target->target_dev = target_inode->i_sb->s_dev;
  	new_entry_target->redirected_ino = redirected_inode->i_ino;
-@@ -1586,9 +1854,6 @@
+@@ -1590,9 +1858,6 @@
  			new_entry_redirected->info.target_pathname, new_entry_redirected->info.redirected_pathname, new_entry_redirected->target_ino, new_entry_redirected->redirected_ino, new_entry_redirected->target_dev, new_entry_redirected->redirected_dev, new_entry_redirected->info.uid_scheme, new_entry_redirected->reversed_lookup_only, new_entry_redirected->spoofed_mnt_id);
  		hash_add_rcu(OPEN_REDIRECT_HLIST, &new_entry_target->node, new_entry_target->target_ino);
  		hash_add_rcu(OPEN_REDIRECT_HLIST, &new_entry_redirected->node, new_entry_redirected->target_ino);
@@ -668,7 +672,7 @@
  		mutex_unlock(&susfs_mutex_lock_open_redirect);
  		synchronize_srcu(&susfs_srcu_open_redirect);
  		if (is_second_dup_found)
-@@ -1604,9 +1869,6 @@
+@@ -1608,9 +1873,6 @@
  			new_entry_redirected->info.target_pathname, new_entry_redirected->info.redirected_pathname, new_entry_redirected->target_ino, new_entry_redirected->redirected_ino, new_entry_redirected->target_dev, new_entry_redirected->redirected_dev, new_entry_redirected->info.uid_scheme, new_entry_redirected->reversed_lookup_only, new_entry_redirected->spoofed_mnt_id);
  	hash_add_rcu(OPEN_REDIRECT_HLIST, &new_entry_target->node, new_entry_target->target_ino);
  	hash_add_rcu(OPEN_REDIRECT_HLIST, &new_entry_redirected->node, new_entry_redirected->target_ino);
@@ -678,7 +682,7 @@
  	mutex_unlock(&susfs_mutex_lock_open_redirect);
  	info.err = 0;
  
-@@ -1628,6 +1890,7 @@
+@@ -1632,6 +1894,7 @@
  
  	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
  		if (!entry->reversed_lookup_only &&
@@ -686,7 +690,7 @@
  			entry->target_dev == inode->i_sb->s_dev)
  		{
  			switch(entry->info.uid_scheme) {
-@@ -1654,7 +1917,7 @@
+@@ -1658,7 +1921,7 @@
  				default:
  					goto out_srcu_read_unlock;
  			}
@@ -695,7 +699,7 @@
  					entry->info.target_pathname, entry->info.redirected_pathname, entry->info.uid_scheme);
  			new_filename = getname_kernel(entry->info.redirected_pathname);
  			srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
-@@ -1672,9 +1935,10 @@
+@@ -1676,9 +1939,10 @@
  
  	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
  		if (entry->reversed_lookup_only &&
@@ -707,7 +711,7 @@
  					entry->info.target_pathname, entry->info.redirected_pathname);
  			if (strlen(entry->info.redirected_pathname) >= buflen) {
  				SUSFS_LOGE("buflen not big enough\n");
-@@ -1700,16 +1964,13 @@
+@@ -1704,16 +1968,13 @@
  
  	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
  		if (entry->reversed_lookup_only &&
@@ -728,7 +732,7 @@
  			srcu_read_unlock(&susfs_srcu_open_redirect, srcu_idx);
  			return 0;
  		}
-@@ -1729,9 +1990,10 @@
+@@ -1733,9 +1994,10 @@
  
  	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
  		if (entry->reversed_lookup_only &&
@@ -740,7 +744,7 @@
  					entry->info.target_pathname);
  			*out_ino = entry->redirected_ino;
  			*out_dev = entry->redirected_dev;
-@@ -1767,9 +2029,13 @@
+@@ -1771,9 +2033,13 @@
  		info.err = -ENOENT;
  		goto out_path_put_path;
  	}

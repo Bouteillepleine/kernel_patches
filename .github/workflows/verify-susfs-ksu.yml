@@ -169,7 +169,7 @@ jobs:
               grep -q 'current_euid().val ? escape_with_root_profile() : 0;' "$t/$c" || { echo "::error::no escape call to change"; exit 1; }
             fi
             python3 scripts/fix_susfs_sulog.py "$t"
-            awk '/^int ksu_handle_execveat_sucompat\(/ {f=1} f && /capture_sucompat\(/ {c=NR} f && /ret = .*escape_with_root_profile\(\)/ {e=NR} f && /emit_pending\(/ {n++} f && /^}/ {ok = c && c < e && n == 2; exit} END {exit !ok}' "$t/$c" \
+            awk '/^int ksu_handle_execveat_sucompat\(/ {f=1} f && /capture_sucompat\(/ {c=NR} f && /ret = .*escape_with_root_profile\(\)/ {e=NR} f && /emit_pending\(/ {n++; if (NR == e + 1) d=1} f && /^}/ {ok = c && c < e && (n == 2 || (n == 1 && d)); exit} END {exit !ok}' "$t/$c" \
               || { echo "::error::$form: the su log event is not taken before the escape"; exit 1; }
             echo "$form: ok"
           done

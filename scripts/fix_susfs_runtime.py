@@ -164,9 +164,26 @@ def sub(b, old, new, what, n=1, rx=False):
     return re.sub(old, new, b, flags=re.S | re.M) if rx else b.replace(old, new)
 
 
+# susfs_is_inode_sus_path() before and since SUSFS of 2026-12-31. marks.patch is cut against the new one.
+ROOT_OLD = "\tif (uid < 10000) {\n\t\treturn false;\n\t}\n\n\tif (!inode->i_mapping) {\n"
+ROOT_NEW = """	// Make sure we target for user apps only.
+	if (uid < 10000)
+		return false;
+
+	// Make sure root allowed apps can always see the sus paths.
+	if (!current->seccomp.mode)
+		return false;
+
+	if (!inode->i_mapping) {
+"""
+
+
 def marks():
-    if "susfs_restore_mark(" in read(C + "/fs/susfs.c"):
+    s = read(C + "/fs/susfs.c")
+    if "susfs_restore_mark(" in s:
         return
+    if s.count(ROOT_OLD) == 1:
+        write(C + "/fs/susfs.c", s.replace(ROOT_OLD, ROOT_NEW))
     p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common", "_susfs", "marks.patch")
     r = subprocess.run(["patch", "-p1", "-F0", "--forward", "--no-backup-if-mismatch", "-d", C, "-i", os.path.abspath(p)],
                        capture_output=True, text=True, stdin=subprocess.DEVNULL)

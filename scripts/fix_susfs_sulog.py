@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Make the su log record the app that asked for root.
 
-The SUSFS enable patch takes the event after the escape and after the path was
-rewritten, so every entry says UID 0, and it leaks the event when argv is empty.
+Until 2026-12-31 the SUSFS enable patch took the event after the escape and after the path
+was rewritten, so every entry said UID 0, and it leaked the event when argv was empty.
 
 usage: fix_susfs_sulog.py <KernelSU tree>
 """
@@ -19,6 +19,9 @@ cap = re.search(r"^[ \t]*pending_sucompat = ksu_sulog_capture_sucompat\([^;]*;\n
 esc = re.search(r"^[ \t]*ret = (?:current_euid\(\)\.val \? )?escape_with_root_profile\(\)(?: : 0)?;\n", f, re.M)
 if not cap or not esc:
     sys.exit("::error::fix_susfs_sulog: ksu_handle_execveat_sucompat() changed shape")
+if cap.start() < esc.start() and f[esc.end():].lstrip().startswith("ksu_sulog_emit_pending("):
+    print("   su log: susfs takes the event before the escape itself")
+    sys.exit(0)
 if cap.start() > esc.start():
     f = f[:esc.start()] + cap[0].rstrip("\n") + "\n" + f[esc.start():cap.start()] + f[cap.end():]
 f, n = re.subn(r'(?<!GFP_KERNEL\);\n)(^[ \t]*)(return -EINVAL;\n[ \t]*}\n\s*ksu_sulog_emit_pending\()',
