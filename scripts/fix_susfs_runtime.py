@@ -164,14 +164,41 @@ def sub(b, old, new, what, n=1, rx=False):
     return re.sub(old, new, b, flags=re.S | re.M) if rx else b.replace(old, new)
 
 
+# susfs_is_inode_sus_path() before and since SUSFS of 2026-12-31. marks.patch is cut against the new one.
+ROOT_OLD = "\tif (uid < 10000) {\n\t\treturn false;\n\t}\n\n\tif (!inode->i_mapping) {\n"
+ROOT_NEW = """	// Make sure we target for user apps only.
+	if (uid < 10000)
+		return false;
+
+	// Make sure root allowed apps can always see the sus paths.
+	if (!current->seccomp.mode)
+		return false;
+
+	if (!inode->i_mapping) {
+"""
+ROOT_SEES = """	/* no seccomp filter: an app with root, it sees everything */
+	if (!current->seccomp.mode)
+		return false;
+
+"""
+
+
 def marks():
-    if "susfs_restore_mark(" in read(C + "/fs/susfs.c"):
+    s = read(C + "/fs/susfs.c")
+    if "susfs_restore_mark(" in s:
         return
+    old = s.count(ROOT_OLD) == 1
+    if old:
+        write(C + "/fs/susfs.c", s.replace(ROOT_OLD, ROOT_NEW))
     p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common", "_susfs", "marks.patch")
     r = subprocess.run(["patch", "-p1", "-F0", "--forward", "--no-backup-if-mismatch", "-d", C, "-i", os.path.abspath(p)],
                        capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if r.returncode:
         die("common/_susfs/marks.patch does not fit fs/susfs.c of this SUSFS\n" + r.stdout + r.stderr)
+    if old:
+        # that SUSFS hides them from every app, with or without a seccomp filter
+        s = sub(read(C + "/fs/susfs.c"), ROOT_SEES, "", "susfs_is_inode_sus_path_for()")
+        write(C + "/fs/susfs.c", sub(s, " || !current->seccomp.mode ||", " ||", "susfs_is_dirent_sus_path()"))
     print("marks: kept in a table when the inode leaves memory")
 
 
