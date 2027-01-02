@@ -1,16 +1,17 @@
 hook: count the callbacks that run, and change one hook at a time
 
 diff --git a/kernel/base/fphook.c b/kernel/base/fphook.c
-index 7c86123..4da228a 100644
+index 7c86123..4685d6a 100644
 --- a/kernel/base/fphook.c
 +++ b/kernel/base/fphook.c
-@@ -26,20 +26,24 @@ uint64_t __attribute__((section(".fp.transit0.text"))) __attribute__((__noinline
+@@ -26,20 +26,26 @@ uint64_t __attribute__((section(".fp.transit0.text"))) __attribute__((__noinline
      hook_fargs0_t fargs;
      fargs.skip_origin = 0;
      fargs.chain = hook_chain;
 +    hook_running(hook_chain, 1);
      for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain0_callback func = hook_chain->befores[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -22,6 +23,7 @@ index 7c86123..4da228a 100644
 +    hook_running(hook_chain, 1);
      for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain0_callback func = hook_chain->afters[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -29,13 +31,14 @@ index 7c86123..4da228a 100644
      return fargs.ret;
  }
  extern void _fp_transit0_end();
-@@ -59,20 +63,24 @@ _fp_transit4(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3)
+@@ -59,20 +65,26 @@ _fp_transit4(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3)
      fargs.arg2 = arg2;
      fargs.arg3 = arg3;
      fargs.chain = hook_chain;
 +    hook_running(hook_chain, 1);
      for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain4_callback func = hook_chain->befores[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -47,6 +50,7 @@ index 7c86123..4da228a 100644
 +    hook_running(hook_chain, 1);
      for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain4_callback func = hook_chain->afters[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -54,13 +58,14 @@ index 7c86123..4da228a 100644
      return fargs.ret;
  }
  
-@@ -98,21 +106,25 @@ _fp_transit8(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_
+@@ -98,21 +110,27 @@ _fp_transit8(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_
      fargs.arg6 = arg6;
      fargs.arg7 = arg7;
      fargs.chain = hook_chain;
 +    hook_running(hook_chain, 1);
      for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain8_callback func = hook_chain->befores[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -73,6 +78,7 @@ index 7c86123..4da228a 100644
 +    hook_running(hook_chain, 1);
      for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain8_callback func = hook_chain->afters[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -80,13 +86,14 @@ index 7c86123..4da228a 100644
      return fargs.ret;
  }
  
-@@ -143,21 +155,25 @@ _fp_transit12(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64
+@@ -143,21 +161,27 @@ _fp_transit12(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64
      fargs.arg10 = arg10;
      fargs.arg11 = arg11;
      fargs.chain = hook_chain;
 +    hook_running(hook_chain, 1);
      for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain12_callback func = hook_chain->befores[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -99,6 +106,7 @@ index 7c86123..4da228a 100644
 +    hook_running(hook_chain, 1);
      for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain12_callback func = hook_chain->afters[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -106,7 +114,7 @@ index 7c86123..4da228a 100644
      return fargs.ret;
  }
  
-@@ -215,7 +231,7 @@ static hook_err_t hook_chain_prepare(uint32_t *transit, int32_t argno, uint32_t
+@@ -215,7 +239,7 @@ static hook_err_t hook_chain_prepare(uint32_t *transit, int32_t argno, uint32_t
      return HOOK_NO_ERR;
  }
  
@@ -115,7 +123,7 @@ index 7c86123..4da228a 100644
  {
      *(uintptr_t *)backup = *(uintptr_t *)fp_addr;
      uintptr_t addrs[2];
-@@ -223,6 +239,13 @@ void fp_hook(uintptr_t fp_addr, void *replace, void **backup)
+@@ -223,6 +247,13 @@ void fp_hook(uintptr_t fp_addr, void *replace, void **backup)
      addrs[1] = fp_addr + 4;
      hotpatch((void **)addrs, (uint32_t *)&replace, 2);
  }
@@ -129,7 +137,7 @@ index 7c86123..4da228a 100644
  KP_EXPORT_SYMBOL(fp_hook);
  
  void fp_unhook(uintptr_t fp_addr, void *backup)
-@@ -234,7 +257,7 @@ void fp_unhook(uintptr_t fp_addr, void *backup)
+@@ -234,7 +265,7 @@ void fp_unhook(uintptr_t fp_addr, void *backup)
  }
  KP_EXPORT_SYMBOL(fp_unhook);
  
@@ -138,7 +146,7 @@ index 7c86123..4da228a 100644
  {
      hook_err_t err = HOOK_NO_ERR;
      if (is_bad_address((void *)fp_addr)) return -HOOK_BAD_ADDRESS;
-@@ -245,16 +268,22 @@ hook_err_t fp_hook_wrap(uintptr_t fp_addr, int32_t argno, void *before, void *af
+@@ -245,16 +276,22 @@ hook_err_t fp_hook_wrap(uintptr_t fp_addr, int32_t argno, void *before, void *af
          chain->hook.fp_addr = fp_addr;
          chain->hook.replace_addr = (uint64_t)(chain->transit + TRANSIT_HASH_NUM);
          err = hook_chain_prepare(chain->transit, argno, *(uint32_t **)fp_addr);
@@ -166,7 +174,7 @@ index 7c86123..4da228a 100644
              chain->states[i] = CHAIN_ITEM_STATE_BUSY;
              dsb(ish);
              chain->udata[i] = udata;
-@@ -272,9 +301,17 @@ hook_err_t fp_hook_wrap(uintptr_t fp_addr, int32_t argno, void *before, void *af
+@@ -272,9 +309,17 @@ hook_err_t fp_hook_wrap(uintptr_t fp_addr, int32_t argno, void *before, void *af
      logkv("Wrap func pointer add: %llx, %llx, %llx failed\n", chain->hook.fp_addr, before, after);
      return -HOOK_CHAIN_FULL;
  }
@@ -185,7 +193,7 @@ index 7c86123..4da228a 100644
  {
      if (is_bad_address((void *)fp_addr)) return;
      fp_hook_chain_t *chain = (fp_hook_chain_t *)hook_get_mem_from_origin(fp_addr);
-@@ -282,13 +319,9 @@ void fp_hook_unwrap(uintptr_t fp_addr, void *before, void *after)
+@@ -282,13 +327,9 @@ void fp_hook_unwrap(uintptr_t fp_addr, void *before, void *after)
      for (int i = 0; i < FP_HOOK_CHAIN_NUM; i++) {
          if (chain->states[i] == CHAIN_ITEM_STATE_READY)
              if ((before && chain->befores[i] == before) || (after && chain->afters[i] == after)) {
@@ -201,7 +209,7 @@ index 7c86123..4da228a 100644
                  break;
              }
      }
-@@ -302,4 +335,11 @@ void fp_hook_unwrap(uintptr_t fp_addr, void *before, void *after)
+@@ -302,4 +343,11 @@ void fp_hook_unwrap(uintptr_t fp_addr, void *before, void *after)
      hook_mem_free(chain);
      logkv("Unwrap func pointer: %llx, %llx, %llx\n", fp_addr, before, after);
  }
@@ -350,10 +358,10 @@ index d13130a..75de060 100644
 +}
 +#endif
 diff --git a/kernel/base/hmem.h b/kernel/base/hmem.h
-index 0ffe448..cd2c9e7 100644
+index 0ffe448..d560ddd 100644
 --- a/kernel/base/hmem.h
 +++ b/kernel/base/hmem.h
-@@ -7,6 +7,68 @@
+@@ -7,6 +7,75 @@
  #define _KP_HMEM_H_
  
  #include <stdint.h>
@@ -374,6 +382,13 @@ index 0ffe448..cd2c9e7 100644
 +        fp_hook_chain_t fp_chain;
 +    } chain __attribute__((aligned(8)));
 +} hook_mem_warp_t __attribute__((aligned(16)));
++
++/* Read the callback after its state: a removed one leaves its address behind */
++#ifdef CONFIG_X86_64
++#define hook_read_barrier() asm volatile("" ::: "memory")
++#else
++#define hook_read_barrier() asm volatile("dmb ishld" ::: "memory")
++#endif
 +
 +#if defined(CONFIG_X86_64) || defined(KP_HOOK_EXTERNAL_CHAIN_PREPARE)
 +#define hook_running(chain, by)
@@ -423,16 +438,17 @@ index 0ffe448..cd2c9e7 100644
  int hook_mem_add(uint64_t start, int32_t size);
  void *hook_mem_zalloc(uintptr_t origin_addr, enum hook_type type);
 diff --git a/kernel/base/hook.c b/kernel/base/hook.c
-index ec34c9c..5d48046 100644
+index ec34c9c..93070fb 100644
 --- a/kernel/base/hook.c
 +++ b/kernel/base/hook.c
-@@ -349,20 +349,24 @@ uint64_t __attribute__((section(".transit0.text"))) __attribute__((__noinline__)
+@@ -349,20 +349,26 @@ uint64_t __attribute__((section(".transit0.text"))) __attribute__((__noinline__)
      hook_fargs0_t fargs;
      fargs.skip_origin = 0;
      fargs.chain = hook_chain;
 +    hook_running(hook_chain, 1);
      for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain0_callback func = hook_chain->befores[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -444,6 +460,7 @@ index ec34c9c..5d48046 100644
 +    hook_running(hook_chain, 1);
      for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain0_callback func = hook_chain->afters[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -451,13 +468,14 @@ index ec34c9c..5d48046 100644
      return fargs.ret;
  }
  #ifndef KP_HOOK_EXTERNAL_CHAIN_PREPARE
-@@ -384,20 +388,24 @@ _transit4(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3)
+@@ -384,20 +390,26 @@ _transit4(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3)
      fargs.arg2 = arg2;
      fargs.arg3 = arg3;
      fargs.chain = hook_chain;
 +    hook_running(hook_chain, 1);
      for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain4_callback func = hook_chain->befores[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -469,6 +487,7 @@ index ec34c9c..5d48046 100644
 +    hook_running(hook_chain, 1);
      for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain4_callback func = hook_chain->afters[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -476,13 +495,14 @@ index ec34c9c..5d48046 100644
      return fargs.ret;
  }
  
-@@ -425,21 +433,25 @@ _transit8(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t a
+@@ -425,21 +437,27 @@ _transit8(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t a
      fargs.arg6 = arg6;
      fargs.arg7 = arg7;
      fargs.chain = hook_chain;
 +    hook_running(hook_chain, 1);
      for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain8_callback func = hook_chain->befores[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -495,6 +515,7 @@ index ec34c9c..5d48046 100644
 +    hook_running(hook_chain, 1);
      for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain8_callback func = hook_chain->afters[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -502,13 +523,14 @@ index ec34c9c..5d48046 100644
      return fargs.ret;
  }
  
-@@ -472,21 +484,25 @@ _transit12(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t
+@@ -472,21 +490,27 @@ _transit12(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t
      fargs.arg10 = arg10;
      fargs.arg11 = arg11;
      fargs.chain = hook_chain;
 +    hook_running(hook_chain, 1);
      for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain12_callback func = hook_chain->befores[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -521,6 +543,7 @@ index ec34c9c..5d48046 100644
 +    hook_running(hook_chain, 1);
      for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
          if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
          hook_chain12_callback func = hook_chain->afters[i];
          if (func) func(&fargs, hook_chain->udata[i]);
      }
@@ -528,7 +551,7 @@ index ec34c9c..5d48046 100644
      return fargs.ret;
  }
  
-@@ -609,7 +625,7 @@ void hook_uninstall(hook_t *hook)
+@@ -609,7 +633,7 @@ void hook_uninstall(hook_t *hook)
  }
  KP_EXPORT_SYMBOL(hook_uninstall);
  
@@ -537,7 +560,7 @@ index ec34c9c..5d48046 100644
  {
      hook_err_t err = HOOK_NO_ERR;
      if (!func || !replace || !backup) {
-@@ -635,9 +651,17 @@ out:
+@@ -635,9 +659,17 @@ out:
      logkv("Hook func: %llx failed, err: %d\n", hook->func_addr, err);
      return err;
  }
@@ -556,7 +579,7 @@ index ec34c9c..5d48046 100644
  {
      uint64_t origin = branch_func_addr((uint64_t)func);
      hook_t *hook = hook_get_mem_from_origin(origin);
-@@ -646,6 +670,13 @@ void unhook(void *func)
+@@ -646,6 +678,13 @@ void unhook(void *func)
      hook_mem_free(hook);
      logkv("Unhook func: %llx\n", (uint64_t)func);
  }
@@ -570,7 +593,7 @@ index ec34c9c..5d48046 100644
  KP_EXPORT_SYMBOL(unhook);
  
  #ifndef KP_HOOK_EXTERNAL_CHAIN_PREPARE
-@@ -700,10 +731,13 @@ static hook_err_t hook_chain_prepare(uint32_t *transit, int32_t argno);
+@@ -700,10 +739,13 @@ static hook_err_t hook_chain_prepare(uint32_t *transit, int32_t argno);
  hook_err_t hook_chain_add(hook_chain_t *chain, void *before, void *after, void *udata)
  {
      for (int i = 0; i < HOOK_CHAIN_NUM; i++) {
@@ -587,7 +610,7 @@ index ec34c9c..5d48046 100644
              chain->states[i] = CHAIN_ITEM_STATE_BUSY;
              dsb(ish);
              chain->udata[i] = udata;
-@@ -728,13 +762,9 @@ void hook_chain_remove(hook_chain_t *chain, void *before, void *after)
+@@ -728,13 +770,9 @@ void hook_chain_remove(hook_chain_t *chain, void *before, void *after)
      for (int i = 0; i < HOOK_CHAIN_NUM; i++) {
          if (chain->states[i] == CHAIN_ITEM_STATE_READY)
              if ((before && chain->befores[i] == before) || (after && chain->afters[i] == after)) {
@@ -603,7 +626,7 @@ index ec34c9c..5d48046 100644
                  break;
              }
      }
-@@ -743,7 +773,7 @@ void hook_chain_remove(hook_chain_t *chain, void *before, void *after)
+@@ -743,7 +781,7 @@ void hook_chain_remove(hook_chain_t *chain, void *before, void *after)
  KP_EXPORT_SYMBOL(hook_chain_remove);
  
  // todo: lock
@@ -612,7 +635,7 @@ index ec34c9c..5d48046 100644
  {
      if (is_bad_address(func)) return -HOOK_BAD_ADDRESS;
      uint64_t faddr = (uint64_t)func;
-@@ -775,9 +805,17 @@ err:
+@@ -775,9 +813,17 @@ err:
      logkv("Wrap func: %llx failed, err: %d\n", hook->func_addr, err);
      return err;
  }
@@ -631,7 +654,7 @@ index ec34c9c..5d48046 100644
  {
      if (is_bad_address(func)) return;
      uint64_t faddr = (uint64_t)func;
-@@ -796,4 +834,11 @@ void hook_unwrap_remove(void *func, void *before, void *after, int remove)
+@@ -796,4 +842,11 @@ void hook_unwrap_remove(void *func, void *before, void *after, int remove)
      hook_mem_free(chain);
      logkv("Unwrap func: %llx\n", (uint64_t)func);
  }
@@ -658,10 +681,18 @@ index dde449a..e3dcefa 100644
  #define FP_HOOK_CHAIN_NUM 0x20
  
 diff --git a/kernel/patch/common/syscall.c b/kernel/patch/common/syscall.c
-index 254c459..7ad0f1b 100644
+index 254c459..945dde2 100644
 --- a/kernel/patch/common/syscall.c
 +++ b/kernel/patch/common/syscall.c
-@@ -443,14 +443,9 @@ static void syscall_hook_remove(int nr, int is_compat, void *before, void *after
+@@ -385,6 +385,7 @@ static int syscall_hook_collect(int nr, int is_compat, struct syscall_hook_snaps
+ 
+     for (int i = 0; i < high; i++) {
+         if (syscall_hooks[i].state != CHAIN_ITEM_STATE_READY) continue;
++        asm volatile("dmb ishld" ::: "memory");
+         if (syscall_hooks[i].nr != nr || syscall_hooks[i].is_compat != is_compat) continue;
+         if (n >= max) break;
+         out[n].before = (syscall_hook_cb_t)syscall_hooks[i].before;
+@@ -443,14 +444,9 @@ static void syscall_hook_remove(int nr, int is_compat, void *before, void *after
          if (before && syscall_hooks[i].before == before) match = 1;
          if (after && syscall_hooks[i].after == after) match = 1;
          if (!match) continue;

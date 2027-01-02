@@ -1,10 +1,10 @@
 kpm: load and unload one at a time, and wait for callbacks of hooks
 
 diff --git a/kernel/patch/common/syscall.c b/kernel/patch/common/syscall.c
-index 7ad0f1b..6245b4a 100644
+index 945dde2..242ec1c 100644
 --- a/kernel/patch/common/syscall.c
 +++ b/kernel/patch/common/syscall.c
-@@ -479,7 +479,7 @@ static long syscall_dispatch_nr(struct pt_regs *regs, unsigned long scno, int is
+@@ -480,7 +480,7 @@ static long syscall_dispatch_nr(struct pt_regs *regs, unsigned long scno, int is
   * read the register frame rather than the struct's args[], but keeping the
   * buffer large enough means a callback that does read args->arg4..7 directly
   * stays in bounds. */
