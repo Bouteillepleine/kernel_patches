@@ -1,0 +1,15 @@
+supercall: leave real truncate() calls alone
+
+diff --git a/kernel/patch/common/supercall.c b/kernel/patch/common/supercall.c
+index 6b7e9c3..5664af1 100644
+--- a/kernel/patch/common/supercall.c
++++ b/kernel/patch/common/supercall.c
+@@ -288,6 +288,8 @@ void supercall_before(hook_fargs6_t *args, void *udata)
+ {
+     if (current_uid() != 0u) // only allow root 
+         return;
++    /* this is also truncate(path, length), which always has a path */
++    if (syscall_argn(args, 0)) return;
+     long ver_xx_cmd = (long)syscall_argn(args, 1);
+ 
+     // todo: from 0.10.5

@@ -1,0 +1,228 @@
+page: show paused and failed KPMs, and what this kernel already has
+
+diff --git a/webui/index.html b/webui/index.html
+index 38b9a4c..20533f6 100644
+--- a/webui/index.html
++++ b/webui/index.html
+@@ -131,6 +131,13 @@
+             <!-- KPM -->
+             <div id="kpm-page" class="page">
+                 <div class="page-content">
++                    <div class="card home-card warning-card content-padding hidden" id="kpm-paused">
++                        <div class="home-card-text">
++                            <div class="home-card-title" data-i18n="title_kpms_paused">KPMs are paused</div>
++                            <div class="home-card-subtitle" data-i18n="msg_kpms_paused">The last start with KPMs did not finish, so none is loaded. Remove the KPM that caused it, then turn them on again.</div>
++                        </div>
++                        <md-filled-tonal-button id="kpm-resume" data-i18n="button_resume">Turn on again</md-filled-tonal-button>
++                    </div>
+                     <div class="module-list content-padding fab-padding" id="kpm-list"></div>
+                     <div class="empty-list" id="kpm-empty-msg" data-i18n="msg_no_module_loaded">No module loaded</div>
+                 </div>
+@@ -189,6 +196,8 @@
+                     <div class="card content-padding animated animate-hidden" id="kernel">
+                         <div class="card-title" slot="headline" data-i18n="title_kernel">Kernel</div>
+                         <div id="kernel-info"></div>
++                        <div class="module-card-subtitle patch-only hidden" id="kernel-has-kpm" data-i18n="msg_kernel_has_kpm">This kernel already has KPM. Patch it again only to embed KPMs.</div>
++                        <div class="module-card-subtitle unpatch-only hidden" data-i18n="msg_unpatch_note">This takes KPM out of the kernel. Removing only the module leaves it in.</div>
+                     </div>
+                     <div class="switch-card content-padding patch-only">
+                         <label>
+diff --git a/webui/page/kpm.js b/webui/page/kpm.js
+index 79e2849..952743f 100644
+--- a/webui/page/kpm.js
++++ b/webui/page/kpm.js
+@@ -31,7 +31,9 @@ function escapeHtml(value) {
+ }
+ 
+ function getLoadModeTag(module) {
+-    const label = module.installed
++    const label = module.saved
++        ? getString(module.failed ? 'label_failed' : 'label_not_loaded')
++        : module.installed
+         ? getString('label_install_mode')
+         : module.load_source === 'embedded'
+             ? getString('info_embedded')
+@@ -133,9 +135,48 @@ async function getInstalledKpms() {
+     return installed.filter(Boolean);
+ }
+ 
++// KPMs of load mode that are not running: they failed to load, or KPMs are paused.
++async function getSavedKpms() {
++    if (import.meta.env.DEV) {
++        return [{ name: 'Failed Module', version: '1.0.0', author: 'test', args: '', saved: true, failed: true, savedPath: '' }];
++    }
++
++    const dir = escapeShell(`${persistDir}/kpm`);
++    const [files, failed] = await Promise.all([
++        exec(`for path in ${dir}/*.kpm; do [ -s "$path" ] && printf '%s\\n' "$path"; done; true`),
++        exec(`cat ${escapeShell(`${persistDir}/failed`)} 2>/dev/null; true`),
++    ]);
++    const failedNames = failed.stdout.split('\n').filter(Boolean);
++    return Promise.all(files.stdout.split('\n').filter(Boolean).map(async savedPath => {
++        const fileName = savedPath.substring(savedPath.lastIndexOf('/') + 1);
++        const info = await getKpmInfo(savedPath) || {};
++        return Object.assign(info, {
++            name: info.name || fileName,
++            savedPath,
++            saved: true,
++            failed: failedNames.includes(fileName),
++            installed: false,
++            loaded: false,
++        });
++    }));
++}
++
++async function updatePausedCard() {
++    const result = await exec(`[ -e ${escapeShell(`${persistDir}/paused`)} ]`);
++    document.getElementById('kpm-paused').classList.toggle('hidden', !import.meta.env.DEV && result.errno !== 0);
++}
++
++async function resumeKpms() {
++    const result = await exec(`rm -f ${escapeShell(`${persistDir}/paused`)} ${escapeShell(`${persistDir}/starting`)}`);
++    if (result.errno === 0) toast(getString('msg_kpms_resumed'));
++    await updatePausedCard();
++}
++
+ async function getKpmList() {
+-    const [runtimeKpms, installedKpms] = await Promise.all([getRuntimeKpms(), getInstalledKpms()]);
+-    const modules = new Map(runtimeKpms.map(module => [module.name, module]));
++    const [runtimeKpms, installedKpms, savedKpms] = await Promise.all([getRuntimeKpms(), getInstalledKpms(), getSavedKpms()]);
++    const installedNames = installedKpms.map(module => module.name);
++    const modules = new Map(savedKpms.filter(module => !installedNames.includes(module.name)).map(module => [module.name, module]));
++    runtimeKpms.forEach(module => modules.set(module.name, module));
+ 
+     installedKpms.forEach(installed => {
+         const runtime = modules.get(installed.name);
+@@ -179,6 +220,12 @@ async function setInstalledModuleEnabled(module, enabled) {
+ }
+ 
+ async function removeModule(module) {
++    if (module.saved) {
++        const result = await exec(`rm -f ${escapeShell(module.savedPath)}`);
++        if (result.errno !== 0) toast(getString('msg_failed_remove_installed_module', module.name));
++        return result.errno === 0;
++    }
++
+     if (module.installed) {
+         if (module.loaded && !await unloadModule(module.name)) {
+             toast(getString('msg_failed_unload_module', module.name));
+@@ -206,6 +253,7 @@ async function refreshKpmList() {
+     emptyMsg.classList.remove('hidden');
+     try {
+         allKpms = await getKpmList();
++        await updatePausedCard();
+     } catch (error) {
+         console.error('Failed to refresh KPM list', error);
+         allKpms = [];
+@@ -233,9 +281,9 @@ function openRemoveDialog(module) {
+     const embedded = isEmbeddedModule(module);
+     const message = embedded
+         ? 'msg_embedded_module_persistent'
+-        : module.installed ? 'msg_remove_installed_module' : 'msg_unload_module';
++        : module.installed || module.saved ? 'msg_remove_installed_module' : 'msg_unload_module';
+     dialog.querySelector('[slot=content]').textContent = getString(message, module.name);
+-    dialog.querySelector('.confirm').textContent = getString(embedded ? 'button_manual_exit' : module.installed ? 'button_remove' : 'button_unload');
++    dialog.querySelector('.confirm').textContent = getString(embedded ? 'button_manual_exit' : module.installed || module.saved ? 'button_remove' : 'button_unload');
+     dialog.querySelector('.cancel').onclick = () => dialog.close();
+     dialog.querySelector('.confirm').onclick = async () => {
+         const confirm = dialog.querySelector('.confirm');
+@@ -280,7 +328,7 @@ function renderKpmList() {
+                 <md-filled-tonal-icon-button class="control" ${module.loaded ? '' : 'disabled'} aria-label="${escapeHtml(getString('title_control_kpmodule'))}">
+                     <md-icon><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -960 960 960"><path d="m370-80-16-128q-13-5-24.5-12T307-235l-119 50L78-375l103-78q-1-7-1-13.5v-27q0-6.5 1-13.5L78-585l110-190 119 50q11-8 23-15t24-12l16-128h220l16 128q13 5 24.5 12t22.5 15l119-50 110 190-103 78q1 7 1 13.5v27q0 6.5-2 13.5l103 78-110 190-118-50q-11 8-23 15t-24 12L590-80H370Zm70-80h79l14-106q31-8 57.5-23.5T639-327l99 41 39-68-86-65q5-14 7-29.5t2-31.5q0-16-2-31.5t-7-29.5l86-65-39-68-99 42q-22-23-48.5-38.5T533-694l-13-106h-79l-14 106q-31 8-57.5 23.5T321-633l-99-41-39 68 86 64q-5 15-7 30t-2 32q0 16 2 31t7 30l-86 65 39 68 99-42q22 23 48.5 38.5T427-266l13 106Zm42-180q58 0 99-41t41-99q0-58-41-99t-99-41q-59 0-99.5 41T342-480q0 58 40.5 99t99.5 41Zm-2-140Z" /></svg></md-icon>
+                 </md-filled-tonal-icon-button>
+-                <md-filled-tonal-icon-button class="unload" aria-label="${escapeHtml(getString(isEmbeddedModule(module) ? 'button_manual_exit' : module.installed ? 'button_remove' : 'button_unload'))}">
++                <md-filled-tonal-icon-button class="unload" aria-label="${escapeHtml(getString(isEmbeddedModule(module) ? 'button_manual_exit' : module.installed || module.saved ? 'button_remove' : 'button_unload'))}">
+                     <md-icon><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -960 960 960"><path d="M280-120q-33 0-56.5-23.5T200-200v-520h-40v-80h200v-40h240v40h200v80h-40v520q0 33-23.5 56.5T680-120H280Zm400-600H280v520h400v-520ZM360-280h80v-360h-80v360Zm160 0h80v-360h-80v360ZM280-720v520-520Z"/></svg></md-icon>
+                 </md-filled-tonal-icon-button>
+             </div>
+@@ -611,6 +659,7 @@ export function initKPMPage() {
+     });
+ 
+     document.getElementById('load').onclick = () => openModeDialog();
++    document.getElementById('kpm-resume').onclick = resumeKpms;
+     setupPullToRefresh(document.querySelector('#kpm-page .page-content'), refreshKpmList);
+ }
+ 
+diff --git a/webui/page/patch.js b/webui/page/patch.js
+index 2fabac5..db7adce 100644
+--- a/webui/page/patch.js
++++ b/webui/page/patch.js
+@@ -119,6 +119,7 @@ async function parseBootimg() {
+ 
+         // Kernel info card
+         document.getElementById('kernel-info').textContent = kimgInfo.banner;
++        document.getElementById('kernel-has-kpm').style.display = kimgInfo.patched ? '' : 'none';
+         document.getElementById('kernel').classList.remove('animate-hidden');
+ 
+         if (kimgInfo.patched && ini.kpimg) {
+diff --git a/webui/public/locales/strings/en.xml b/webui/public/locales/strings/en.xml
+index 5bf157c..eeaf848 100644
+--- a/webui/public/locales/strings/en.xml
++++ b/webui/public/locales/strings/en.xml
+@@ -100,4 +100,12 @@
+     <string name="msg_error_loading_apps">Error loading apps: </string>
+     <string name="msg_error_rendering_apps">Error rendering apps: </string>
+     <string name="msg_unknown">Unknown</string>
++    <string name="title_kpms_paused">KPMs are paused</string>
++    <string name="button_resume">Turn on again</string>
++    <string name="label_not_loaded">NOT LOADED</string>
++    <string name="label_failed">FAILED TO LOAD</string>
++    <string name="msg_kpms_paused">The last start with KPMs did not finish, so none is loaded. Remove the KPM that caused it, then turn them on again.</string>
++    <string name="msg_kpms_resumed">KPMs load again at the next restart</string>
++    <string name="msg_kernel_has_kpm">This kernel already has KPM. Patch it again only to embed KPMs.</string>
++    <string name="msg_unpatch_note">This takes KPM out of the kernel. Removing only the module leaves it in.</string>
+ </resources>
+\ No newline at end of file
+diff --git a/webui/public/locales/strings/fr.xml b/webui/public/locales/strings/fr.xml
+index 5257cd0..0b1ca99 100644
+--- a/webui/public/locales/strings/fr.xml
++++ b/webui/public/locales/strings/fr.xml
+@@ -79,4 +79,12 @@
+     <string name="msg_error_loading_apps">Erreur du chargement des applis: </string>
+     <string name="msg_error_rendering_apps">Erreur d'affichage des applis: </string>
+     <string name="msg_unknown">Inconnu</string>
++    <string name="title_kpms_paused">Les KPM sont en pause</string>
++    <string name="button_resume">Réactiver</string>
++    <string name="label_not_loaded">NON CHARGÉ</string>
++    <string name="label_failed">ÉCHEC DU CHARGEMENT</string>
++    <string name="msg_kpms_paused">Le dernier démarrage avec des KPM ne s'est pas terminé, aucun n'est donc chargé. Supprimez le KPM en cause, puis réactivez-les.</string>
++    <string name="msg_kpms_resumed">Les KPM seront chargés au prochain redémarrage</string>
++    <string name="msg_kernel_has_kpm">Ce noyau a déjà KPM. Ne le patchez à nouveau que pour intégrer des KPM.</string>
++    <string name="msg_unpatch_note">Ceci retire KPM du noyau. Supprimer seulement le module ne le retire pas.</string>
+ </resources>
+\ No newline at end of file
+diff --git a/webui/public/locales/strings/zh-CN.xml b/webui/public/locales/strings/zh-CN.xml
+index e87e378..87d39aa 100644
+--- a/webui/public/locales/strings/zh-CN.xml
++++ b/webui/public/locales/strings/zh-CN.xml
+@@ -100,4 +100,12 @@
+     <string name="msg_error_loading_apps">加载应用时出错：</string>
+     <string name="msg_error_rendering_apps">渲染应用时出错：</string>
+     <string name="msg_unknown">未知</string>
++    <string name="title_kpms_paused">KPM 已暂停</string>
++    <string name="button_resume">重新启用</string>
++    <string name="label_not_loaded">未加载</string>
++    <string name="label_failed">加载失败</string>
++    <string name="msg_kpms_paused">上次加载 KPM 的启动未完成，因此没有加载任何 KPM。请移除导致问题的 KPM，然后重新启用。</string>
++    <string name="msg_kpms_resumed">KPM 将在下次重启时重新加载</string>
++    <string name="msg_kernel_has_kpm">此内核已包含 KPM。仅在需要嵌入 KPM 时才再次修补。</string>
++    <string name="msg_unpatch_note">此操作会从内核中移除 KPM。仅删除模块不会移除它。</string>
+ </resources>
+\ No newline at end of file
+diff --git a/webui/styles.css b/webui/styles.css
+index 186d841..35450db 100644
+--- a/webui/styles.css
++++ b/webui/styles.css
+@@ -268,6 +268,12 @@ body {
+     color: var(--md-sys-color-on-secondary-container);
+ }
+ 
++#kpm-paused {
++    flex-shrink: 0;
++    flex-direction: column;
++    align-items: flex-end;
++}
++
+ .home-card md-text-button {
+     --md-sys-color-primary: var(--md-sys-color-on-primary);
+ }

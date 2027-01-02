@@ -1,0 +1,15 @@
+supercall: the id list goes to user space, copy it that way
+
+diff --git a/kernel/patch/common/supercall.c b/kernel/patch/common/supercall.c
+index 808e5d0..c8a6a49 100644
+--- a/kernel/patch/common/supercall.c
++++ b/kernel/patch/common/supercall.c
+@@ -201,7 +201,7 @@ static long call_kstorage_write(int gid, long did, void *data, int offset, int d
+ 
+ static long call_list_kstorage_ids(int gid, long *ids, int ids_len)
+ {
+-    return list_kstorage_ids(gid, ids, ids_len, false);
++    return list_kstorage_ids(gid, ids, ids_len, true);
+ }
+ 
+ static long call_kstorage_remove(int gid, long did)

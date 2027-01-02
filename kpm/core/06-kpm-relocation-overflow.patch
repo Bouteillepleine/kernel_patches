@@ -1,0 +1,15 @@
+kpm: fix the overflow check of 32 and 64-bit relocations
+
+diff --git a/kernel/patch/module/relo.c b/kernel/patch/module/relo.c
+index 348dd77..7683503 100644
+--- a/kernel/patch/module/relo.c
++++ b/kernel/patch/module/relo.c
+@@ -40,7 +40,7 @@ static u64 do_reloc(enum aarch64_reloc_op reloc_op, void *place, u64 val)
+ 
+ static int reloc_data(enum aarch64_reloc_op op, void *place, u64 val, int len)
+ {
+-    u64 imm_mask = (1 << len) - 1;
++    u64 imm_mask = len < 64 ? (1ull << len) - 1 : ~0ull;
+     s64 sval = do_reloc(op, place, val);
+ 
+     switch (len) {

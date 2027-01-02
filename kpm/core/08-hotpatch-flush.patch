@@ -1,0 +1,46 @@
+hotpatch: flush the TLB of the alias page and the instruction cache
+
+diff --git a/kernel/base/hotpatch.c b/kernel/base/hotpatch.c
+index 910750e..9a6301d 100644
+--- a/kernel/base/hotpatch.c
++++ b/kernel/base/hotpatch.c
+@@ -63,6 +63,15 @@ static void modify_entry_kernel(uintptr_t va, uintptr_t *entry, uintptr_t value)
+     flush_tlb_kernel_range(va, va + CONT_PTES * page_size);
+ }
+ 
++static void set_alias(uintptr_t pte)
++{
++    *alias_entry = 0;
++    flush_tlb_kernel_page((uintptr_t)alias_page);
++    *alias_entry = pte;
++    dsb(ish);
++    isb();
++}
++
+ int hotpatch_nosync(void *addr, uint32_t value)
+ {
+     uintptr_t tp = (uintptr_t)addr;
+@@ -71,12 +80,10 @@ int hotpatch_nosync(void *addr, uint32_t value)
+         // todo: fixmap
+         uintptr_t phys = pgtable_phys_kernel(tp);
+         if (!phys) return -EFAULT;
+-        *alias_entry = (alias_pte & ~table_pa_mask) | (phys & ~(page_size - 1));
+-        dsb(ish);
++        set_alias((alias_pte & ~table_pa_mask) | (phys & ~(page_size - 1)));
+         void *alias_addr = alias_page + (tp & (page_size - 1));
+         int rc = kfunc(aarch64_insn_patch_text_nosync)(alias_addr, value);
+-        *alias_entry = alias_pte;
+-        dsb(ish);
++        set_alias(alias_pte);
+         if (!rc) return rc;
+     }
+     uintptr_t *entry = pgtable_entry_kernel(tp);
+@@ -106,6 +113,8 @@ static int hotpatch_cb(void *arg)
+     if (!index || index == num_online_cpus()) {
+         for (i = 0; ret == 0 && i < pp->cnt; ++i)
+             ret = hotpatch_nosync(pp->addrs[i], pp->values[i]);
++        /* the patched words, and the new trampoline they jump to */
++        flush_icache_all();
+ 
+         atomic_inc(&pp->index);
+     } else {

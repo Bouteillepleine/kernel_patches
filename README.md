@@ -18,6 +18,7 @@ If these patches help you build your kernel, a ⭐ star on this repo helps other
 | `experimental` | BORE, ADIOS, vendor module blacklisting |
 | `next/susfs_fix_patches/<set>` | KernelSU-Next fix sets, picked by `enable_patch.sha256`, then by SUSFS version |
 | `oneplus/hmbird` | HMBIRD / fengchi patches (A16) |
+| `kpm/core`, `kpm/module` | Fixes for [KPatch-Next-EXP](https://github.com/741afb7/KPatch-Next-EXP) and [its module](https://github.com/741afb7/KPatch-Next-Module-EXP), for the commits pinned in the OPlus builder |
 | `scripts` | Apply, surgery and verify scripts called by the builders |
 | `ccache` | ccache binary used by the builders |
 | `ccache/ecs`, `.github/workflows/build-ccache.yml`, `ccache-ecs-*` releases | [ccache-ECS](https://github.com/cctv18/ccache-ECS) by cctv18 with our fixes, built from source for the builders |

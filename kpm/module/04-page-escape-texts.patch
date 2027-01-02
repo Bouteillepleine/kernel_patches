@@ -1,0 +1,104 @@
+page: show KPM texts as text, check KPM names, start over after a failed run
+
+diff --git a/webui/page/kpm.js b/webui/page/kpm.js
+index ea8cf0d..79e2849 100644
+--- a/webui/page/kpm.js
++++ b/webui/page/kpm.js
+@@ -466,8 +466,8 @@ async function uploadAndLoadModule() {
+         const tmpDir = `${modDir}/tmp`;
+         try {
+             const { tmpPath, info } = await prepareUpload(file, onProgress, signal);
+-            if (!info || !info.name) {
+-                toast(getString('msg_failed_get_module_info'));
++            if (!info || !isValidInstalledModuleName(info.name)) {
++                toast(getString(info?.name ? 'msg_invalid_kpm_name' : 'msg_failed_get_module_info'));
+                 await exec(`rm -rf ${escapeShell(tmpDir)}`);
+                 return;
+             }
+@@ -614,4 +614,4 @@ export function initKPMPage() {
+     setupPullToRefresh(document.querySelector('#kpm-page .page-content'), refreshKpmList);
+ }
+ 
+-export { loadModule, refreshKpmList, handleFileUpload, uploadFile };
+\ No newline at end of file
++export { loadModule, refreshKpmList, handleFileUpload, uploadFile, escapeHtml };
+\ No newline at end of file
+diff --git a/webui/page/patch.js b/webui/page/patch.js
+index 1dc469a..2fabac5 100644
+--- a/webui/page/patch.js
++++ b/webui/page/patch.js
+@@ -1,6 +1,6 @@
+ import { exec, spawn, toast } from 'kernelsu-alt';
+ import { modDir, escapeShell } from '../index.js';
+-import { handleFileUpload, uploadFile } from './kpm.js';
++import { handleFileUpload, uploadFile, escapeHtml } from './kpm.js';
+ import { getString } from '../language.js';
+ 
+ function uInt2String(ver) {
+@@ -211,14 +211,14 @@ function renderKpmList() {
+         card.innerHTML = `
+             <div class="module-card-header">
+                 <div class="flex-header">
+-                    <div class="module-card-title">${item.name}</div>
++                    <div class="module-card-title">${escapeHtml(item.name)}</div>
+                     ${isNew ? '' : '<div class="tag">' + getString('info_embedded') + '</div>'}
+                 </div>
+-                <div class="module-card-subtitle">${item.version}, ${getString('info_author', item.author || getString('msg_unknown'))}</div>
+-                <div class="module-card-subtitle">${getString('info_args', item.args ? item.args : '(null)')}</div>
++                <div class="module-card-subtitle">${escapeHtml(item.version)}, ${escapeHtml(getString('info_author', item.author || getString('msg_unknown')))}</div>
++                <div class="module-card-subtitle">${escapeHtml(getString('info_args', item.args ? item.args : '(null)'))}</div>
+             </div>
+             <div class="module-card-content">
+-                <div class="module-card-text">${item.description || getString('info_no_description')}</div>
++                <div class="module-card-text">${escapeHtml(item.description || getString('info_no_description'))}</div>
+             </div>
+             <md-divider></md-divider>
+             <div class="module-card-actions">
+@@ -336,7 +336,9 @@ function patch(type) {
+     const flashToDevice = document.getElementById('flash-to-device');
+ 
+     const onOutput = (data) => {
+-        terminal.innerHTML += `<div>${data}</div>`;
++        const line = document.createElement('div');
++        line.textContent = data;
++        terminal.appendChild(line);
+         pageContent.scrollTo({ top: pageContent.scrollHeight, behavior: 'smooth' });
+     };
+ 
+@@ -357,15 +359,15 @@ function patch(type) {
+         newExtras.forEach(extra => {
+             args.push('-M', `${modDir}/tmp/${extra.fileName}`);
+             if (extra.args) args.push('-A', escapeShell(extra.args));
+-            if (extra.event) args.push('-V', extra.event);
++            if (extra.event) args.push('-V', escapeShell(extra.event));
+             args.push('-T', 'kpm');
+         });
+ 
+         // Embeded kpm
+         existedExtras.forEach(extra => {
+-            args.push('-E', extra.name);
++            args.push('-E', escapeShell(extra.name));
+             if (extra.args) args.push('-A', escapeShell(extra.args));
+-            if (extra.event) args.push('-V', extra.event);
++            if (extra.event) args.push('-V', escapeShell(extra.event));
+             args.push('-T', 'kpm');
+         });
+     } else {
+@@ -389,11 +391,13 @@ function patch(type) {
+     process.on('exit', (code) => {
+         if (code === 0) {
+             document.getElementById('reboot-fab').classList.remove('hide');
+-            bootSlot = '';
+-            bootDev = '';
+-            kimgInfo = { banner: '', patched: false };
+-            newExtras = [];
+         }
++        // The work folder goes away below, so the next run starts from the beginning.
++        bootSlot = '';
++        bootDev = '';
++        kimgInfo = { banner: '', patched: false };
++        existedExtras = [];
++        newExtras = [];
+         exec(`rm -rf ${modDir}/tmp`);
+     });
+ }

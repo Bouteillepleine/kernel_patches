@@ -1,0 +1,18 @@
+action: say what to do when the page does not stay open
+
+diff --git a/module/action.sh b/module/action.sh
+index f8cfadf..8bf9274 100644
+--- a/module/action.sh
++++ b/module/action.sh
+@@ -1,9 +1,9 @@
+ #!/bin/sh
+ 
+ if pm path io.github.a13e300.ksuwebui >/dev/null 2>&1; then
+-    echo "- Launching WebUI in KSUWebUIStandalone..."
++    echo "- Opening the page in KsuWebUI"
+     am start -n "io.github.a13e300.ksuwebui/.WebUIActivity" -e id "KPatch-Next"
+-    echo "- WebUI launched successfully."
++    echo "- If it closes at once, give KsuWebUI root in your manager, or use the WebUI button there."
+ else
+     echo "! No WebUI app found"
+     sleep 2
