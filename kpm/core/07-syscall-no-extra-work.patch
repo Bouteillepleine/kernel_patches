@@ -47,10 +47,33 @@ index 6100d72..7c86123 100644
          flush_icache_all();
          fp_hook(chain->hook.fp_addr, (void *)chain->hook.replace_addr, (void **)&chain->hook.origin_fp);
 diff --git a/kernel/patch/common/syscall.c b/kernel/patch/common/syscall.c
-index e5c6c89..2610164 100644
+index e5c6c89..254c459 100644
 --- a/kernel/patch/common/syscall.c
 +++ b/kernel/patch/common/syscall.c
-@@ -657,7 +657,8 @@ KP_EXPORT_SYMBOL(hook_syscalln_gated);
+@@ -566,9 +566,22 @@ static void syscall_dispatch_after(hook_fargs8_t *args, void *udata)
+     regs->regs[0] = args->ret;
+ }
+ 
++static int syscall_dispatch_closed = 0;
++
++/* From here on tasks can be inside the function that the dispatcher patches, and one that
++ * was preempted in its first instructions would go on in the middle of the jump. */
++void syscall_dispatch_close(void)
++{
++    syscall_dispatch_closed = 1;
++}
++
+ void syscall_dispatch_init(void)
+ {
+     if (syscall_hook_global) return;
++    if (syscall_dispatch_closed) {
++        logkfi("only at boot, keep per-syscall hooks\n");
++        return;
++    }
+     if (!has_syscall_wrapper) {
+         log_boot("syscall dispatcher: no syscall wrapper, keep per-syscall hooks\n");
+         return;
+@@ -657,7 +670,8 @@ KP_EXPORT_SYMBOL(hook_syscalln_gated);
  
  void unhook_syscalln_gated(int nr, void *before, void *after)
  {
@@ -60,7 +83,7 @@ index e5c6c89..2610164 100644
      if (sys_call_table) return fp_unwrap_syscalln(nr, 0, before, after);
      return inline_unwrap_syscalln(nr, 0, before, after);
  }
-@@ -674,7 +675,7 @@ KP_EXPORT_SYMBOL(hook_compat_syscalln_gated);
+@@ -674,7 +688,7 @@ KP_EXPORT_SYMBOL(hook_compat_syscalln_gated);
  
  void unhook_compat_syscalln_gated(int nr, void *before, void *after)
  {
@@ -99,8 +122,20 @@ index 81ea98b..fc87d69 100644
  
      unsigned long copy_process_addr = patch_config->copy_process;
      if (copy_process_addr) {
+diff --git a/kernel/patch/include/syscall.h b/kernel/patch/include/syscall.h
+index 8b7cb5e..ea08c0f 100644
+--- a/kernel/patch/include/syscall.h
++++ b/kernel/patch/include/syscall.h
+@@ -178,6 +178,7 @@ void unhook_compat_syscalln(int nr, void *before, void *after);
+  * hook_syscalln_gated transparently falls back to the per-syscall mechanism.
+  */
+ void syscall_dispatch_init(void);
++void syscall_dispatch_close(void);
+ 
+ /**
+  * @brief Non-zero once the global syscall dispatcher hook is active.
 diff --git a/kernel/patch/patch.c b/kernel/patch/patch.c
-index 58e9045..e88cc77 100644
+index 58e9045..89fc3f2 100644
 --- a/kernel/patch/patch.c
 +++ b/kernel/patch/patch.c
 @@ -67,9 +67,8 @@ static void before_rest_init(hook_fargs4_t *args, void *udata)
@@ -111,7 +146,7 @@ index 58e9045..e88cc77 100644
 -     * dispatcher when it is hooked at invoke_syscall granularity. */
 -    syscall_dispatch_init();
 +    /* No syscall_dispatch_init(): it makes every syscall of every app slower. Syscall
-+     * hooks use the syscall table, a KPM that wants the dispatcher can start it. */
++     * hooks use the syscall table, a KPM loaded at boot can start the dispatcher. */
  
      if ((rc = resolve_struct())) goto out;
      log_boot("resolve_struct done: %d\n", rc);
@@ -125,3 +160,11 @@ index 58e9045..e88cc77 100644
  out:
      return;
  }
+@@ -139,6 +135,7 @@ static void before_kernel_init(hook_fargs4_t *args, void *udata)
+ static void after_kernel_init(hook_fargs4_t *args, void *udata)
+ {
+     extra_event_init(EXTRA_EVENT_POST_KERNEL_INIT);
++    syscall_dispatch_close();
+ }
+ 
+ int patch()
