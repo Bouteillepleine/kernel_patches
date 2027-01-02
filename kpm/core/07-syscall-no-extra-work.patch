@@ -46,6 +46,29 @@ index 6100d72..7c86123 100644
          if (err) return err;
          flush_icache_all();
          fp_hook(chain->hook.fp_addr, (void *)chain->hook.replace_addr, (void **)&chain->hook.origin_fp);
+diff --git a/kernel/patch/common/syscall.c b/kernel/patch/common/syscall.c
+index e5c6c89..2610164 100644
+--- a/kernel/patch/common/syscall.c
++++ b/kernel/patch/common/syscall.c
+@@ -657,7 +657,8 @@ KP_EXPORT_SYMBOL(hook_syscalln_gated);
+ 
+ void unhook_syscalln_gated(int nr, void *before, void *after)
+ {
+-    if (syscall_hook_global) return syscall_hook_remove(nr, 0, before, after);
++    /* the dispatcher can have been started after this hook went into the table */
++    if (syscall_hook_global) syscall_hook_remove(nr, 0, before, after);
+     if (sys_call_table) return fp_unwrap_syscalln(nr, 0, before, after);
+     return inline_unwrap_syscalln(nr, 0, before, after);
+ }
+@@ -674,7 +675,7 @@ KP_EXPORT_SYMBOL(hook_compat_syscalln_gated);
+ 
+ void unhook_compat_syscalln_gated(int nr, void *before, void *after)
+ {
+-    if (syscall_hook_global) return syscall_hook_remove(nr, 1, before, after);
++    if (syscall_hook_global) syscall_hook_remove(nr, 1, before, after);
+     if (compat_sys_call_table) return fp_unwrap_syscalln(nr, 1, before, after);
+     return inline_unwrap_syscalln(nr, 1, before, after);
+ }
 diff --git a/kernel/patch/common/taskob.c b/kernel/patch/common/taskob.c
 index 81ea98b..fc87d69 100644
 --- a/kernel/patch/common/taskob.c

@@ -1,5 +1,18 @@
 kpm: callbacks may sleep, and unload waits for them
 
+diff --git a/kernel/linux/include/linux/rcupdate.h b/kernel/linux/include/linux/rcupdate.h
+index 43090ad..3343045 100644
+--- a/kernel/linux/include/linux/rcupdate.h
++++ b/kernel/linux/include/linux/rcupdate.h
+@@ -73,7 +73,7 @@ static inline void rcu_barrier_tasks_rude(void)
+ }
+ static inline void synchronize_rcu(void)
+ {
+-    kfunc_call(rcu_barrier_tasks_rude)
++    kfunc_call(synchronize_rcu)
+ }
+ static inline unsigned long get_completed_synchronize_rcu(void)
+ {
 diff --git a/kernel/patch/include/module.h b/kernel/patch/include/module.h
 index dc988b1..76c4424 100644
 --- a/kernel/patch/include/module.h
@@ -14,7 +27,7 @@ index dc988b1..76c4424 100644
      char load_source[16];
  
 diff --git a/kernel/patch/module/module.c b/kernel/patch/module/module.c
-index ae4d49f..3e1773c 100644
+index ae4d49f..7882318 100644
 --- a/kernel/patch/module/module.c
 +++ b/kernel/patch/module/module.c
 @@ -23,6 +23,8 @@
@@ -103,17 +116,16 @@ index ae4d49f..3e1773c 100644
      /*
       * The module exit callback is arbitrary teardown: it may sleep and may
       * call synchronize_rcu() (e.g. unregister_break_hook/unregister_step_hook).
-@@ -549,9 +590,6 @@ long unload_module(const char *name, void *__user reserved)
+@@ -549,7 +590,7 @@ long unload_module(const char *name, void *__user reserved)
       */
      long rc = (*mod->exit)(reserved);
  
 -    /* Drain readers that found mod before it was unlinked, then free. */
--    synchronize_rcu();
--
++    /* a callback of a hook that it just removed may still be on its way out */
+     synchronize_rcu();
+ 
      if (mod->args) kvfree(mod->args);
-     if (mod->ctl_args) kvfree(mod->ctl_args);
-     kp_free_exec(mod->start);
-@@ -624,13 +662,8 @@ long module_control0(const char *name, const char *ctl_args, char *__user out_ms
+@@ -624,13 +665,8 @@ long module_control0(const char *name, const char *ctl_args, char *__user out_ms
      logkfi("name %s, args: %s\n", name, ctl_args);
  
      long rc = 0;
@@ -129,7 +141,7 @@ index ae4d49f..3e1773c 100644
  
      if (!mod->ctl0 || !*mod->ctl0) {
          logkfe("no ctl0\n");
-@@ -638,21 +671,25 @@ long module_control0(const char *name, const char *ctl_args, char *__user out_ms
+@@ -638,21 +674,25 @@ long module_control0(const char *name, const char *ctl_args, char *__user out_ms
          goto out;
      }
  
@@ -162,7 +174,7 @@ index ae4d49f..3e1773c 100644
      return rc;
  }
  
-@@ -660,13 +697,8 @@ long module_control1(const char *name, void *a1, void *a2, void *a3)
+@@ -660,13 +700,8 @@ long module_control1(const char *name, void *a1, void *a2, void *a3)
  {
      logkfi("name %s, a1: %llx, a2: %llx, a3: %llx\n", name, a1, a2, a3);
      long rc = 0;
@@ -178,7 +190,7 @@ index ae4d49f..3e1773c 100644
  
      if (!mod->ctl1 || !*mod->ctl1) {
          logkfe("no ctl1\n");
-@@ -678,7 +710,7 @@ long module_control1(const char *name, void *a1, void *a2, void *a3)
+@@ -678,7 +713,7 @@ long module_control1(const char *name, void *a1, void *a2, void *a3)
  
      logkfi("name: %s, rc: %d\n", name, rc);
  out:
@@ -187,7 +199,7 @@ index ae4d49f..3e1773c 100644
      return rc;
  }
  
-@@ -688,20 +720,20 @@ long notify_modules_event(const char *event, const char *args, void *__user rese
+@@ -688,20 +723,20 @@ long notify_modules_event(const char *event, const char *args, void *__user rese
  
      long result = 0;
      int count = 0;
