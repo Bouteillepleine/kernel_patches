@@ -1,3 +1,4 @@
 # sha256 of kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch this set fits.
 # Split from v2.4.0-b98fcee: susfs takes the su log event before the escape itself now.
 9126c3f884c0c68ead06c36034003e8e97026ab7d6ad59aa9da7121fb0cc024d  # susfs 2026-12-31 (6f9e0f8), the same on all five gki-* branches
+3021b33cfb10b44523641fbd6d8ca8c3c1fe8eb253d46673ad82f56b5c5e55ce  # susfs 2027-01-02 (10cec8f), the same on all five gki-* branches: Kconfig help text only
