@@ -1,0 +1,22 @@
+hook: unhook() of a wrapped function also stops its callbacks
+
+diff --git a/kernel/base/hook.c b/kernel/base/hook.c
+index 93070fb..0b85d80 100644
+--- a/kernel/base/hook.c
++++ b/kernel/base/hook.c
+@@ -675,6 +675,15 @@ static void do_unhook(void *func)
+     hook_t *hook = hook_get_mem_from_origin(origin);
+     if (!hook) return;
+     hook_uninstall(hook);
++    /* KPMs also remove a hook_wrap() this way. A task that is still in the function
++     * comes back through the hook and must not call them any more. */
++    if (local_container_of(hook, hook_mem_warp_t, chain)->type == INLINE_CHAIN) {
++        hook_chain_t *chain = (hook_chain_t *)hook;
++        for (int i = 0; i < HOOK_CHAIN_NUM; i++) {
++            chain->states[i] = CHAIN_ITEM_STATE_EMPTY;
++        }
++        dsb(ish);
++    }
+     hook_mem_free(hook);
+     logkv("Unhook func: %llx\n", (uint64_t)func);
+ }
