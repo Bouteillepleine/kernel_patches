@@ -1,0 +1,40 @@
+From a9733b5aa3e32015ed202114673b77fd0a37ea00 Mon Sep 17 00:00:00 2001
+From: Chris Wiseman <chriswiseman@google.com>
+Date: Wed, 04 Nov 2026 22:11:10 +0000
+Subject: [PATCH] ANDROID: binder: fix page leak in concurrent page installation
+
+When two threads race to install the same page in
+binder_install_single_page(), the second thread gets -EBUSY from
+binder_page_insert() and looks up the already-installed page via
+binder_page_lookup().
+
+binder_page_lookup() calls get_user_pages_remote(), which takes an
+extra page reference that neither binder_page_lookup() nor
+binder_install_single_page() drops.  When the page is later freed by
+the shrinker or on process exit, that extra reference keeps the page
+pinned and leaks it.
+
+Call put_page() in binder_page_lookup() before returning the page.
+
+Bug: 581077452
+Fixes: d1716b4b78fb ("binder: concurrent page installation")
+Cc: stable@vger.kernel.org
+Change-Id: I7b849e615048a2c3d95716420831947562819403
+Signed-off-by: Chris Wiseman <chriswiseman@google.com>
+---
+diff --git a/drivers/android/binder_alloc.c b/drivers/android/binder_alloc.c
+--- a/drivers/android/binder_alloc.c
++++ b/drivers/android/binder_alloc.c
+@@ -254,7 +254,11 @@
+ 					       &page, NULL);
+ 	mmap_read_unlock(mm);
+ 
+-	return npages > 0 ? page : NULL;
++	if (npages <= 0)
++		return NULL;
++
++	put_page(page);
++	return page;
+ }
+ 
+ static int binder_page_insert(struct binder_alloc *alloc,
