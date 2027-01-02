@@ -1,19 +1,20 @@
 kpm: callbacks may sleep, and unload waits for them
 
 diff --git a/kernel/patch/include/module.h b/kernel/patch/include/module.h
-index dc988b1..7ca2de1 100644
+index dc988b1..76c4424 100644
 --- a/kernel/patch/include/module.h
 +++ b/kernel/patch/include/module.h
-@@ -38,6 +38,7 @@ struct module
+@@ -38,6 +38,8 @@ struct module
      } info;
  
      char *args, *ctl_args;
 +    atomic_t users;
++    unsigned long order;
      char load_event[32];
      char load_source[16];
  
 diff --git a/kernel/patch/module/module.c b/kernel/patch/module/module.c
-index ae4d49f..b9fd5ac 100644
+index ae4d49f..3e1773c 100644
 --- a/kernel/patch/module/module.c
 +++ b/kernel/patch/module/module.c
 @@ -23,6 +23,8 @@
@@ -25,18 +26,27 @@ index ae4d49f..b9fd5ac 100644
  
  #include "module.h"
  #include "relo.h"
-@@ -505,7 +507,9 @@ long load_module_ex(const void *data, int len, const char *args, const char *eve
+@@ -448,6 +450,7 @@ static int elf_header_check(struct load_info *info)
+ 
+ struct module modules = { 0 };
+ static spinlock_t module_lock;
++static unsigned long load_order = 0;
+ 
+ long load_module_ex(const void *data, int len, const char *args, const char *event, const char *source,
+                     void *__user reserved)
+@@ -505,7 +508,10 @@ long load_module_ex(const void *data, int len, const char *args, const char *eve
  
      if (!rc) {
          logkfi("[%s] succeed with [%s] \n", mod->info.name, args);
 -        list_add_tail(&mod->list, &modules.list);
 +        unsigned long flags = kp_private_spin_lock(&module_lock);
++        mod->order = ++load_order;
 +        list_add_tail_rcu(&mod->list, &modules.list);
 +        kp_private_spin_unlock(&module_lock, flags);
          goto out;
      } else {
          set_load_error(info, "module init failed");
-@@ -528,18 +532,52 @@ long load_module(const void *data, int len, const char *args, const char *event,
+@@ -528,18 +534,53 @@ long load_module(const void *data, int len, const char *args, const char *event,
      return load_module_ex(data, len, args, event, "embedded", reserved);
  }
  
@@ -51,13 +61,14 @@ index ae4d49f..b9fd5ac 100644
 +    return mod;
 +}
 +
-+static struct module *get_module_at(int index)
++/* The KPM loaded first after this one. Its place in the list can change while a callback sleeps. */
++static struct module *get_module_after(unsigned long order)
 +{
 +    struct module *pos, *mod = 0;
 +    rcu_read_lock();
 +    list_for_each_entry(pos, &modules.list, list)
 +    {
-+        if (index--) continue;
++        if (pos->order <= order) continue;
 +        mod = pos;
 +        atomic_inc(&mod->users);
 +        break;
@@ -92,7 +103,7 @@ index ae4d49f..b9fd5ac 100644
      /*
       * The module exit callback is arbitrary teardown: it may sleep and may
       * call synchronize_rcu() (e.g. unregister_break_hook/unregister_step_hook).
-@@ -549,9 +587,6 @@ long unload_module(const char *name, void *__user reserved)
+@@ -549,9 +590,6 @@ long unload_module(const char *name, void *__user reserved)
       */
      long rc = (*mod->exit)(reserved);
  
@@ -102,7 +113,7 @@ index ae4d49f..b9fd5ac 100644
      if (mod->args) kvfree(mod->args);
      if (mod->ctl_args) kvfree(mod->ctl_args);
      kp_free_exec(mod->start);
-@@ -624,13 +659,8 @@ long module_control0(const char *name, const char *ctl_args, char *__user out_ms
+@@ -624,13 +662,8 @@ long module_control0(const char *name, const char *ctl_args, char *__user out_ms
      logkfi("name %s, args: %s\n", name, ctl_args);
  
      long rc = 0;
@@ -118,7 +129,7 @@ index ae4d49f..b9fd5ac 100644
  
      if (!mod->ctl0 || !*mod->ctl0) {
          logkfe("no ctl0\n");
-@@ -638,21 +668,25 @@ long module_control0(const char *name, const char *ctl_args, char *__user out_ms
+@@ -638,21 +671,25 @@ long module_control0(const char *name, const char *ctl_args, char *__user out_ms
          goto out;
      }
  
@@ -151,7 +162,7 @@ index ae4d49f..b9fd5ac 100644
      return rc;
  }
  
-@@ -660,13 +694,8 @@ long module_control1(const char *name, void *a1, void *a2, void *a3)
+@@ -660,13 +697,8 @@ long module_control1(const char *name, void *a1, void *a2, void *a3)
  {
      logkfi("name %s, a1: %llx, a2: %llx, a3: %llx\n", name, a1, a2, a3);
      long rc = 0;
@@ -167,7 +178,7 @@ index ae4d49f..b9fd5ac 100644
  
      if (!mod->ctl1 || !*mod->ctl1) {
          logkfe("no ctl1\n");
-@@ -678,7 +707,7 @@ long module_control1(const char *name, void *a1, void *a2, void *a3)
+@@ -678,7 +710,7 @@ long module_control1(const char *name, void *a1, void *a2, void *a3)
  
      logkfi("name: %s, rc: %d\n", name, rc);
  out:
@@ -176,7 +187,7 @@ index ae4d49f..b9fd5ac 100644
      return rc;
  }
  
-@@ -688,20 +717,18 @@ long notify_modules_event(const char *event, const char *args, void *__user rese
+@@ -688,20 +720,20 @@ long notify_modules_event(const char *event, const char *args, void *__user rese
  
      long result = 0;
      int count = 0;
@@ -191,7 +202,9 @@ index ae4d49f..b9fd5ac 100644
 -        logkfi("event: %s, module: %s, rc: %ld\n", event, pos->info.name, rc);
 -        if (rc < 0 && !result) result = rc;
 -        count++;
-+    for (int i = 0; (pos = get_module_at(i)); i++) {
++    unsigned long order = 0;
++    while ((pos = get_module_after(order))) {
++        order = pos->order;
 +        if (pos->event && *pos->event) {
 +            long rc = (*pos->event)(event, args, reserved);
 +            logkfi("event: %s, module: %s, rc: %ld\n", event, pos->info.name, rc);
