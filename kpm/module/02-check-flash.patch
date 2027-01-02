@@ -1,0 +1,62 @@
+patch: check what was written, stop on a kernel with another KPM patch
+
+diff --git a/module/patch/boot_patch.sh b/module/patch/boot_patch.sh
+index 1847358..78d81db 100644
+--- a/module/patch/boot_patch.sh
++++ b/module/patch/boot_patch.sh
+@@ -45,6 +45,13 @@ magiskboot unpack "$BOOTIMAGE" >/dev/null 2>&1
+   fi
+ fi
+ 
++if grep -aq KP1158 kernel; then
++	echo "! Patcher has Aborted."
++	echo "! This kernel already has KPM from KernelPatch or SukiSU."
++	echo "! Patched twice it does not start."
++	exit 1
++fi
++
+ if kptools -i kernel -f | grep -q "CONFIG_KPM=y"; then
+ 	echo "! Patcher has Aborted."
+ 	echo "! Detected built-in KPM (CONFIG_KPM=y)."
+@@ -95,7 +102,7 @@ if [ "$FLASH_TO_DEVICE" = "true" ]; then
+     echo "- Flashing new boot image"
+     flash_image new-boot.img "$BOOTIMAGE"
+     if [ $? -ne 0 ]; then
+-      >&2 echo "! Flash error: $?"
++      >&2 echo "! The boot partition was not written correctly. Do not restart, flash again."
+       save_image_to_storage "new-boot.img"
+       exit 1
+     fi
+diff --git a/module/patch/boot_unpatch.sh b/module/patch/boot_unpatch.sh
+index 8b6ccd2..1d21318 100644
+--- a/module/patch/boot_unpatch.sh
++++ b/module/patch/boot_unpatch.sh
+@@ -59,7 +59,7 @@ if [ -f "new-boot.img" ]; then
+   flash_image new-boot.img "$BOOTIMAGE"
+ 
+   if [ $? -ne 0 ]; then
+-    >&2 echo "! Flash error: $?"
++    >&2 echo "! The boot partition was not written correctly. Do not restart, flash again."
+     save_image_to_storage "new-boot.img"
+     exit 1
+   fi
+diff --git a/module/patch/util_functions.sh b/module/patch/util_functions.sh
+index d241ee0..e7a5e06 100644
+--- a/module/patch/util_functions.sh
++++ b/module/patch/util_functions.sh
+@@ -266,8 +266,14 @@ flash_image() {
+       blockdev --setrw "$2"
+       local blk_ro=$(blockdev --getro "$2")
+       [ "$blk_ro" -eq 1 ] && return 2
+-      eval "$CMD1" | dd of="$2" bs="$blk_bs" iflag=fullblock conv=notrunc,fsync 2>/dev/null
++      eval "$CMD1" | dd of="$2" bs="$blk_bs" iflag=fullblock conv=notrunc,fsync 2>/dev/null || return 3
+       sync
++      # Read it back from the partition, not from memory
++      blockdev --flushbufs "$2" 2>/dev/null
++      case "$1" in
++        *.gz) ;;
++        *) [ "$(head -c "$img_sz" "$2" | sha256sum)" = "$(sha256sum < "$1")" ] || return 3 ;;
++      esac
+   } elif [ -c "$2" ]; then {
+       flash_eraseall "$2" >&2
+       eval "$CMD1" | nandwrite -p "$2" - >&2

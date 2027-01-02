@@ -1,0 +1,170 @@
+syscall: no extra work for apps when no KPM hooks their syscalls
+
+diff --git a/kernel/base/fphook.c b/kernel/base/fphook.c
+index 6100d72..7c86123 100644
+--- a/kernel/base/fphook.c
++++ b/kernel/base/fphook.c
+@@ -163,7 +163,10 @@ _fp_transit12(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64
+ 
+ extern void _fp_transit12_end();
+ 
+-static hook_err_t hook_chain_prepare(uint32_t *transit, int32_t argno)
++/* kCFI reads the type hash in front of a function before it calls it */
++#define TRANSIT_HASH_NUM 2
++
++static hook_err_t hook_chain_prepare(uint32_t *transit, int32_t argno, uint32_t *origin)
+ {
+     uint64_t transit_start, transit_end;
+     switch (argno) {
+@@ -194,13 +197,16 @@ static hook_err_t hook_chain_prepare(uint32_t *transit, int32_t argno)
+     int32_t transit_num = (transit_end - transit_start) / 4;
+ 
+     // todo: assert
+-    if (transit_num + 6 > TRANSIT_INST_NUM) return -HOOK_TRANSIT_NO_MEM;
++    if (transit_num + 6 + TRANSIT_HASH_NUM > TRANSIT_INST_NUM) return -HOOK_TRANSIT_NO_MEM;
++
++    fp_hook_chain_t *chain = local_container_of(transit, fp_hook_chain_t, transit);
++    for (int i = 0; origin && i < TRANSIT_HASH_NUM; i++) transit[i] = origin[i - TRANSIT_HASH_NUM];
++    transit += TRANSIT_HASH_NUM;
+ 
+     transit[0] = ARM64_BTI_JC;
+     transit[1] = 0x58000070; // LDR X16, #12
+     transit[2] = 0x14000004; // B #16
+     transit[3] = ARM64_NOP;
+-    fp_hook_chain_t *chain = local_container_of(transit, fp_hook_chain_t, transit);
+     transit[4] = ((uint64_t)chain) & 0xFFFFFFFF;
+     transit[5] = ((uint64_t)chain) >> 32u;
+     for (int i = 0; i < transit_num; i++) {
+@@ -237,8 +243,8 @@ hook_err_t fp_hook_wrap(uintptr_t fp_addr, int32_t argno, void *before, void *af
+         chain = (fp_hook_chain_t *)hook_mem_zalloc(fp_addr, FUNCTION_POINTER_CHAIN);
+         if (!chain) return -HOOK_NO_MEM;
+         chain->hook.fp_addr = fp_addr;
+-        chain->hook.replace_addr = (uint64_t)chain->transit;
+-        err = hook_chain_prepare(chain->transit, argno);
++        chain->hook.replace_addr = (uint64_t)(chain->transit + TRANSIT_HASH_NUM);
++        err = hook_chain_prepare(chain->transit, argno, *(uint32_t **)fp_addr);
+         if (err) return err;
+         flush_icache_all();
+         fp_hook(chain->hook.fp_addr, (void *)chain->hook.replace_addr, (void **)&chain->hook.origin_fp);
+diff --git a/kernel/patch/common/syscall.c b/kernel/patch/common/syscall.c
+index e5c6c89..254c459 100644
+--- a/kernel/patch/common/syscall.c
++++ b/kernel/patch/common/syscall.c
+@@ -566,9 +566,22 @@ static void syscall_dispatch_after(hook_fargs8_t *args, void *udata)
+     regs->regs[0] = args->ret;
+ }
+ 
++static int syscall_dispatch_closed = 0;
++
++/* From here on tasks can be inside the function that the dispatcher patches, and one that
++ * was preempted in its first instructions would go on in the middle of the jump. */
++void syscall_dispatch_close(void)
++{
++    syscall_dispatch_closed = 1;
++}
++
+ void syscall_dispatch_init(void)
+ {
+     if (syscall_hook_global) return;
++    if (syscall_dispatch_closed) {
++        logkfi("only at boot, keep per-syscall hooks\n");
++        return;
++    }
+     if (!has_syscall_wrapper) {
+         log_boot("syscall dispatcher: no syscall wrapper, keep per-syscall hooks\n");
+         return;
+@@ -657,7 +670,8 @@ KP_EXPORT_SYMBOL(hook_syscalln_gated);
+ 
+ void unhook_syscalln_gated(int nr, void *before, void *after)
+ {
+-    if (syscall_hook_global) return syscall_hook_remove(nr, 0, before, after);
++    /* the dispatcher can have been started after this hook went into the table */
++    if (syscall_hook_global) syscall_hook_remove(nr, 0, before, after);
+     if (sys_call_table) return fp_unwrap_syscalln(nr, 0, before, after);
+     return inline_unwrap_syscalln(nr, 0, before, after);
+ }
+@@ -674,7 +688,7 @@ KP_EXPORT_SYMBOL(hook_compat_syscalln_gated);
+ 
+ void unhook_compat_syscalln_gated(int nr, void *before, void *after)
+ {
+-    if (syscall_hook_global) return syscall_hook_remove(nr, 1, before, after);
++    if (syscall_hook_global) syscall_hook_remove(nr, 1, before, after);
+     if (compat_sys_call_table) return fp_unwrap_syscalln(nr, 1, before, after);
+     return inline_unwrap_syscalln(nr, 1, before, after);
+ }
+diff --git a/kernel/patch/common/taskob.c b/kernel/patch/common/taskob.c
+index 81ea98b..fc87d69 100644
+--- a/kernel/patch/common/taskob.c
++++ b/kernel/patch/common/taskob.c
+@@ -142,17 +142,6 @@ struct task_ext *kf_task_ext_ensure(struct task_struct *task)
+     return ext;
+ }
+ 
+-static inline void prepare_init_ext(struct task_struct *task)
+-{
+-    struct task_ext *ext = task_ext_create(task);
+-    if (!ext) {
+-        logkfe("task_ext_create(init) FAILED\n");
+-        return;
+-    }
+-    task_ext_reset(ext);
+-    dsb(ish);
+-}
+-
+ static void prepare_task_ext(struct task_struct *new, struct task_struct *old)
+ {
+     struct task_ext *old_ext = get_task_ext(old);
+@@ -206,7 +195,6 @@ int task_observer()
+     int rc = 0;
+ 
+     spin_lock_init(&task_ext_lock);
+-    prepare_init_ext(init_task);
+ 
+     unsigned long copy_process_addr = patch_config->copy_process;
+     if (copy_process_addr) {
+diff --git a/kernel/patch/include/syscall.h b/kernel/patch/include/syscall.h
+index 8b7cb5e..ea08c0f 100644
+--- a/kernel/patch/include/syscall.h
++++ b/kernel/patch/include/syscall.h
+@@ -178,6 +178,7 @@ void unhook_compat_syscalln(int nr, void *before, void *after);
+  * hook_syscalln_gated transparently falls back to the per-syscall mechanism.
+  */
+ void syscall_dispatch_init(void);
++void syscall_dispatch_close(void);
+ 
+ /**
+  * @brief Non-zero once the global syscall dispatcher hook is active.
+diff --git a/kernel/patch/patch.c b/kernel/patch/patch.c
+index 58e9045..89fc3f2 100644
+--- a/kernel/patch/patch.c
++++ b/kernel/patch/patch.c
+@@ -67,9 +67,8 @@ static void before_rest_init(hook_fargs4_t *args, void *udata)
+     if ((rc = bypass_kcfi())) goto out;
+     log_boot("bypass_kcfi done: %d\n", rc);
+ 
+-    /* Must precede supercall_install so syscall 45 can register with the global
+-     * dispatcher when it is hooked at invoke_syscall granularity. */
+-    syscall_dispatch_init();
++    /* No syscall_dispatch_init(): it makes every syscall of every app slower. Syscall
++     * hooks use the syscall table, a KPM loaded at boot can start the dispatcher. */
+ 
+     if ((rc = resolve_struct())) goto out;
+     log_boot("resolve_struct done: %d\n", rc);
+@@ -92,9 +91,6 @@ static void before_rest_init(hook_fargs4_t *args, void *udata)
+     rc = resolve_pt_regs();
+     log_boot("resolve_pt_regs done: %d\n", rc);
+ 
+-    rc = rehook_init();
+-    log_boot("rehook_init done: %d\n", rc);
+-
+ out:
+     return;
+ }
+@@ -139,6 +135,7 @@ static void before_kernel_init(hook_fargs4_t *args, void *udata)
+ static void after_kernel_init(hook_fargs4_t *args, void *udata)
+ {
+     extra_event_init(EXTRA_EVENT_POST_KERNEL_INIT);
++    syscall_dispatch_close();
+ }
+ 
+ int patch()

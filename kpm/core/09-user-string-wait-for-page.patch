@@ -1,0 +1,20 @@
+utils: read a user string from a page that is not in memory yet on 6.7 and newer
+
+diff --git a/kernel/patch/common/utils.c b/kernel/patch/common/utils.c
+index d5e390c..ffc0773 100644
+--- a/kernel/patch/common/utils.c
++++ b/kernel/patch/common/utils.c
+@@ -101,9 +101,10 @@ KP_EXPORT_SYMBOL(compat_copy_to_user);
+ 
+ long compat_strncpy_from_user(char *dest, const char __user *src, long count)
+ {
+-    if (kver > VERSION(6, 7, 0)){
+-        kfunc_call(strncpy_from_user_nofault, dest, src, count);
+-        kfunc_call(strncpy_from_unsafe_user, dest, src, count);
++    if (kver > VERSION(6, 7, 0) && kfunc(strncpy_from_user_nofault)) {
++        long rc = kfunc(strncpy_from_user_nofault)(dest, src, count);
++        /* the page may just not be in memory yet, below that is waited for */
++        if (rc != -EFAULT) return rc;
+     }
+     
+     if (kfunc(strncpy_from_user)) {

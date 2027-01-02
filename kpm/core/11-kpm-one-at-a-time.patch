@@ -1,0 +1,113 @@
+kpm: load and unload one at a time, and wait for callbacks of hooks
+
+diff --git a/kernel/patch/common/syscall.c b/kernel/patch/common/syscall.c
+index 945dde2..242ec1c 100644
+--- a/kernel/patch/common/syscall.c
++++ b/kernel/patch/common/syscall.c
+@@ -480,7 +480,7 @@ static long syscall_dispatch_nr(struct pt_regs *regs, unsigned long scno, int is
+  * read the register frame rather than the struct's args[], but keeping the
+  * buffer large enough means a callback that does read args->arg4..7 directly
+  * stays in bounds. */
+-static void syscall_dispatch_before(hook_fargs8_t *args, void *udata)
++void syscall_dispatch_before(hook_fargs8_t *args, void *udata)
+ {
+     (void)udata;
+     struct pt_regs *regs = (struct pt_regs *)args->arg0;
+diff --git a/kernel/patch/include/syscall.h b/kernel/patch/include/syscall.h
+index ea08c0f..28eb691 100644
+--- a/kernel/patch/include/syscall.h
++++ b/kernel/patch/include/syscall.h
+@@ -179,6 +179,7 @@ void unhook_compat_syscalln(int nr, void *before, void *after);
+  */
+ void syscall_dispatch_init(void);
+ void syscall_dispatch_close(void);
++void syscall_dispatch_before(hook_fargs8_t *args, void *udata);
+ 
+ /**
+  * @brief Non-zero once the global syscall dispatcher hook is active.
+diff --git a/kernel/patch/module/module.c b/kernel/patch/module/module.c
+index 7882318..92ddfba 100644
+--- a/kernel/patch/module/module.c
++++ b/kernel/patch/module/module.c
+@@ -3,6 +3,8 @@
+  * Copyright (C) 2023 bmax121. All Rights Reserved.
+  */
+ 
++#include <syscall.h>
++#include "../../base/hmem.h"
+ #include <uapi/asm-generic/errno.h>
+ #include <pgtable.h>
+ #include <kpmalloc.h>
+@@ -452,8 +454,23 @@ struct module modules = { 0 };
+ static spinlock_t module_lock;
+ static unsigned long load_order = 0;
+ 
+-long load_module_ex(const void *data, int len, const char *args, const char *event, const char *source,
+-                    void *__user reserved)
++/* After exit(), which removed the hooks. A callback that another task is still in is waited for. If
++ * it does not end, the memory is kept: a small leak instead of a crash. */
++static void free_module(struct module *mod)
++{
++    synchronize_rcu();
++    if (hook_mem_in_use((uint64_t)mod->start, (uint64_t)mod->start + mod->size, syscall_dispatch_before)) {
++        logkfi("[%s] can still be in use, its memory is kept\n", mod->info.name);
++        return;
++    }
++    if (mod->args) kvfree(mod->args);
++    if (mod->ctl_args) kvfree(mod->ctl_args);
++    kp_free_exec(mod->start);
++    kvfree(mod);
++}
++
++static long do_load_module(const void *data, int len, const char *args, const char *event, const char *source,
++                           void *__user reserved)
+ {
+     struct load_info load_info = { .len = len, .hdr = data };
+     struct load_info *info = &load_info;
+@@ -517,6 +534,8 @@ long load_module_ex(const void *data, int len, const char *args, const char *eve
+         set_load_error(info, "module init failed");
+         logkfi("[%s] failed with [%s] error: %ld, try exit ...\n", mod->info.name, args, rc);
+         (*mod->exit)(reserved);
++        free_module(mod);
++        goto out;
+     }
+ 
+ free:
+@@ -529,6 +548,18 @@ out:
+     return rc;
+ }
+ 
++/* KPMs are loaded and unloaded one at a time */
++static kp_work_t module_work;
++
++long load_module_ex(const void *data, int len, const char *args, const char *event, const char *source,
++                    void *__user reserved)
++{
++    int locked = kp_work_lock(&module_work);
++    long rc = do_load_module(data, len, args, event, source, reserved);
++    kp_work_unlock(&module_work, locked);
++    return rc;
++}
++
+ long load_module(const void *data, int len, const char *args, const char *event, void *__user reserved)
+ {
+     return load_module_ex(data, len, args, event, "embedded", reserved);
+@@ -588,15 +619,10 @@ long unload_module(const char *name, void *__user reserved)
+      * calling synchronize_rcu() while holding rcu_read_lock() self-deadlocks,
+      * since the grace period cannot end while the caller is itself a reader.
+      */
++    int locked = kp_work_lock(&module_work);
+     long rc = (*mod->exit)(reserved);
+-
+-    /* a callback of a hook that it just removed may still be on its way out */
+-    synchronize_rcu();
+-
+-    if (mod->args) kvfree(mod->args);
+-    if (mod->ctl_args) kvfree(mod->ctl_args);
+-    kp_free_exec(mod->start);
+-    kvfree(mod);
++    free_module(mod);
++    kp_work_unlock(&module_work, locked);
+     logkfi("name: %s, rc: %ld\n", name, rc);
+     return rc;
+ }

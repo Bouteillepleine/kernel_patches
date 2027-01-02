@@ -1,0 +1,138 @@
+supercall: ids and data go to user space, copy them that way
+
+diff --git a/kernel/patch/common/kstorage.c b/kernel/patch/common/kstorage.c
+index dad96c3..29a94fc 100644
+--- a/kernel/patch/common/kstorage.c
++++ b/kernel/patch/common/kstorage.c
+@@ -169,29 +169,40 @@ KP_EXPORT_SYMBOL(on_each_kstorage_elem);
+ 
+ int read_kstorage(int gid, long did, void *data, int offset, int len, bool data_is_user)
+ {
+-    int rc = 0;
++    void *buf = data;
+     rcu_read_lock();
+-
+     const struct kstorage *pos = get_kstorage(gid, did);
++    int dlen = IS_ERR(pos) ? 0 : pos->dlen;
++    rcu_read_unlock();
++
++    if (IS_ERR(pos)) return PTR_ERR(pos);
++    if (offset < 0 || offset > dlen || len < 0) return -EINVAL;
++    if (len > dlen - offset) len = dlen - offset;
++    if (!len) return 0;
++    /* a copy to user space may sleep, so not in the RCU section */
++    if (data_is_user && !(buf = vmalloc(len))) return -ENOMEM;
+ 
++    int rc = 0;
++    rcu_read_lock();
++    pos = get_kstorage(gid, did);
+     if (IS_ERR(pos)) {
+-        rcu_read_unlock();
+-        return PTR_ERR(pos);
++        rc = PTR_ERR(pos);
++    } else {
++        if (len > pos->dlen - offset) len = pos->dlen - offset;
++        if (len > 0) memcpy(buf, pos->data + offset, len);
+     }
+-
+-    int min_len = pos->dlen - offset > len ? len : pos->dlen - offset;
++    rcu_read_unlock();
+ 
+     if (data_is_user) {
+-        int cplen = compat_copy_to_user(data, pos->data + offset, min_len);
+-        if (cplen <= 0) {
+-            logkfe("compat_copy_to_user error: %d", cplen);
+-            rc = cplen;
++        if (!rc && len > 0) {
++            int cplen = compat_copy_to_user(data, buf, len);
++            if (cplen <= 0) {
++                logkfe("compat_copy_to_user error: %d", cplen);
++                rc = cplen;
++            }
+         }
+-    } else {
+-        memcpy(data, pos->data + offset, min_len);
++        kvfree(buf);
+     }
+-
+-    rcu_read_unlock();
+     return rc;
+ }
+ KP_EXPORT_SYMBOL(read_kstorage);
+@@ -202,9 +213,18 @@ int list_kstorage_ids(int gid, long *ids, int idslen, bool data_is_user)
+ 
+     int cnt = 0;
+     int rc = 0;
++    long *buf = ids;
+ 
+     struct kstorage *pos = 0;
+ 
++    if (data_is_user) {
++        /* a copy to user space may sleep, so not in the RCU section */
++        if (idslen > group_sizes[gid]) idslen = group_sizes[gid];
++        if (idslen <= 0) return 0;
++        buf = vmalloc(idslen * sizeof(long));
++        if (!buf) return -ENOMEM;
++    }
++
+     rcu_read_lock();
+ 
+     for (int b = 0; b < KSTORAGE_NBUCKETS; b++) {
+@@ -212,16 +232,7 @@ int list_kstorage_ids(int gid, long *ids, int idslen, bool data_is_user)
+         {
+             if (cnt >= idslen) goto out;
+ 
+-            if (data_is_user) {
+-                int cplen = compat_copy_to_user(ids + cnt, &pos->did, sizeof(pos->did));
+-                if (cplen <= 0) {
+-                    logkfe("compat_copy_to_user error: %d", cplen);
+-                    rc = cplen;
+-                    goto out;
+-                }
+-            } else {
+-                memcpy(ids + cnt, &pos->did, sizeof(pos->did));
+-            }
++            memcpy(buf + cnt, &pos->did, sizeof(pos->did));
+             cnt++;
+         }
+     }
+@@ -229,6 +240,15 @@ int list_kstorage_ids(int gid, long *ids, int idslen, bool data_is_user)
+ out:
+     rcu_read_unlock();
+ 
++    if (data_is_user) {
++        int cplen = cnt ? compat_copy_to_user(ids, buf, cnt * sizeof(long)) : 1;
++        if (cplen <= 0) {
++            logkfe("compat_copy_to_user error: %d", cplen);
++            rc = cplen;
++        }
++        kvfree(buf);
++    }
++
+     return rc ? rc : cnt;
+ }
+ KP_EXPORT_SYMBOL(list_kstorage_ids);
+@@ -248,9 +268,8 @@ int remove_kstorage(int gid, long did)
+     {
+         if (pos->did == did) {
+             hlist_del_rcu(&pos->hnode);
+-            kp_private_spin_unlock(lock, flags);
+-
+             group_sizes[gid]--;
++            kp_private_spin_unlock(lock, flags);
+ 
+             bool async = true;
+             if (async) {
+diff --git a/kernel/patch/common/supercall.c b/kernel/patch/common/supercall.c
+index 808e5d0..c8a6a49 100644
+--- a/kernel/patch/common/supercall.c
++++ b/kernel/patch/common/supercall.c
+@@ -201,7 +201,7 @@ static long call_kstorage_write(int gid, long did, void *data, int offset, int d
+ 
+ static long call_list_kstorage_ids(int gid, long *ids, int ids_len)
+ {
+-    return list_kstorage_ids(gid, ids, ids_len, false);
++    return list_kstorage_ids(gid, ids, ids_len, true);
+ }
+ 
+ static long call_kstorage_remove(int gid, long did)

@@ -1,0 +1,711 @@
+hook: count the callbacks that run, and change one hook at a time
+
+diff --git a/kernel/base/fphook.c b/kernel/base/fphook.c
+index 7c86123..4685d6a 100644
+--- a/kernel/base/fphook.c
++++ b/kernel/base/fphook.c
+@@ -26,20 +26,26 @@ uint64_t __attribute__((section(".fp.transit0.text"))) __attribute__((__noinline
+     hook_fargs0_t fargs;
+     fargs.skip_origin = 0;
+     fargs.chain = hook_chain;
++    hook_running(hook_chain, 1);
+     for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain0_callback func = hook_chain->befores[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     if (!fargs.skip_origin) {
+         transit0_func_t origin_func = (transit0_func_t)hook_chain->hook.origin_fp;
+         fargs.ret = origin_func();
+     }
++    hook_running(hook_chain, 1);
+     for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain0_callback func = hook_chain->afters[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     return fargs.ret;
+ }
+ extern void _fp_transit0_end();
+@@ -59,20 +65,26 @@ _fp_transit4(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3)
+     fargs.arg2 = arg2;
+     fargs.arg3 = arg3;
+     fargs.chain = hook_chain;
++    hook_running(hook_chain, 1);
+     for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain4_callback func = hook_chain->befores[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     if (!fargs.skip_origin) {
+         transit4_func_t origin_func = (transit4_func_t)hook_chain->hook.origin_fp;
+         fargs.ret = origin_func(fargs.arg0, fargs.arg1, fargs.arg2, fargs.arg3);
+     }
++    hook_running(hook_chain, 1);
+     for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain4_callback func = hook_chain->afters[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     return fargs.ret;
+ }
+ 
+@@ -98,21 +110,27 @@ _fp_transit8(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_
+     fargs.arg6 = arg6;
+     fargs.arg7 = arg7;
+     fargs.chain = hook_chain;
++    hook_running(hook_chain, 1);
+     for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain8_callback func = hook_chain->befores[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     if (!fargs.skip_origin) {
+         transit8_func_t origin_func = (transit8_func_t)hook_chain->hook.origin_fp;
+         fargs.ret =
+             origin_func(fargs.arg0, fargs.arg1, fargs.arg2, fargs.arg3, fargs.arg4, fargs.arg5, fargs.arg6, fargs.arg7);
+     }
++    hook_running(hook_chain, 1);
+     for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain8_callback func = hook_chain->afters[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     return fargs.ret;
+ }
+ 
+@@ -143,21 +161,27 @@ _fp_transit12(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64
+     fargs.arg10 = arg10;
+     fargs.arg11 = arg11;
+     fargs.chain = hook_chain;
++    hook_running(hook_chain, 1);
+     for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain12_callback func = hook_chain->befores[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     if (!fargs.skip_origin) {
+         transit12_func_t origin_func = (transit12_func_t)hook_chain->hook.origin_fp;
+         fargs.ret = origin_func(fargs.arg0, fargs.arg1, fargs.arg2, fargs.arg3, fargs.arg4, fargs.arg5, fargs.arg6,
+                                 fargs.arg7, fargs.arg8, fargs.arg9, fargs.arg10, fargs.arg11);
+     }
++    hook_running(hook_chain, 1);
+     for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain12_callback func = hook_chain->afters[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     return fargs.ret;
+ }
+ 
+@@ -215,7 +239,7 @@ static hook_err_t hook_chain_prepare(uint32_t *transit, int32_t argno, uint32_t
+     return HOOK_NO_ERR;
+ }
+ 
+-void fp_hook(uintptr_t fp_addr, void *replace, void **backup)
++static void do_fp_hook(uintptr_t fp_addr, void *replace, void **backup)
+ {
+     *(uintptr_t *)backup = *(uintptr_t *)fp_addr;
+     uintptr_t addrs[2];
+@@ -223,6 +247,13 @@ void fp_hook(uintptr_t fp_addr, void *replace, void **backup)
+     addrs[1] = fp_addr + 4;
+     hotpatch((void **)addrs, (uint32_t *)&replace, 2);
+ }
++void fp_hook(uintptr_t fp_addr, void *replace, void **backup)
++{
++    int locked = kp_work_lock(&hook_work);
++    hook_mem_note(replace);
++    do_fp_hook(fp_addr, replace, backup);
++    kp_work_unlock(&hook_work, locked);
++}
+ KP_EXPORT_SYMBOL(fp_hook);
+ 
+ void fp_unhook(uintptr_t fp_addr, void *backup)
+@@ -234,7 +265,7 @@ void fp_unhook(uintptr_t fp_addr, void *backup)
+ }
+ KP_EXPORT_SYMBOL(fp_unhook);
+ 
+-hook_err_t fp_hook_wrap(uintptr_t fp_addr, int32_t argno, void *before, void *after, void *udata)
++static hook_err_t do_fp_hook_wrap(uintptr_t fp_addr, int32_t argno, void *before, void *after, void *udata)
+ {
+     hook_err_t err = HOOK_NO_ERR;
+     if (is_bad_address((void *)fp_addr)) return -HOOK_BAD_ADDRESS;
+@@ -245,16 +276,22 @@ hook_err_t fp_hook_wrap(uintptr_t fp_addr, int32_t argno, void *before, void *af
+         chain->hook.fp_addr = fp_addr;
+         chain->hook.replace_addr = (uint64_t)(chain->transit + TRANSIT_HASH_NUM);
+         err = hook_chain_prepare(chain->transit, argno, *(uint32_t **)fp_addr);
+-        if (err) return err;
++        if (err) {
++            hook_mem_free(chain);
++            return err;
++        }
+         flush_icache_all();
+-        fp_hook(chain->hook.fp_addr, (void *)chain->hook.replace_addr, (void **)&chain->hook.origin_fp);
++        do_fp_hook(chain->hook.fp_addr, (void *)chain->hook.replace_addr, (void **)&chain->hook.origin_fp);
+     }
+ 
+     for (int i = 0; i < FP_HOOK_CHAIN_NUM; i++) {
+-        if ((before && chain->befores[i] == before) || (after && chain->afters[i] == after)) return -HOOK_DUPLICATED;
++        if (chain->states[i] == CHAIN_ITEM_STATE_READY &&
++            ((before && chain->befores[i] == before) || (after && chain->afters[i] == after)))
++            return -HOOK_DUPLICATED;
+ 
+-        // todo: atomic or lock
+-        if (chain->states[i] == CHAIN_ITEM_STATE_EMPTY) {
++        /* not one that was used before while a task can still be in its callback */
++        if (chain->states[i] == CHAIN_ITEM_STATE_EMPTY &&
++            (!(chain->befores[i] || chain->afters[i]) || !hook_is_running(chain))) {
+             chain->states[i] = CHAIN_ITEM_STATE_BUSY;
+             dsb(ish);
+             chain->udata[i] = udata;
+@@ -272,9 +309,17 @@ hook_err_t fp_hook_wrap(uintptr_t fp_addr, int32_t argno, void *before, void *af
+     logkv("Wrap func pointer add: %llx, %llx, %llx failed\n", chain->hook.fp_addr, before, after);
+     return -HOOK_CHAIN_FULL;
+ }
++
++hook_err_t fp_hook_wrap(uintptr_t fp_addr, int32_t argno, void *before, void *after, void *udata)
++{
++    int locked = kp_work_lock(&hook_work);
++    hook_err_t rc = do_fp_hook_wrap(fp_addr, argno, before, after, udata);
++    kp_work_unlock(&hook_work, locked);
++    return rc;
++}
+ KP_EXPORT_SYMBOL(fp_hook_wrap);
+ 
+-void fp_hook_unwrap(uintptr_t fp_addr, void *before, void *after)
++static void do_fp_hook_unwrap(uintptr_t fp_addr, void *before, void *after)
+ {
+     if (is_bad_address((void *)fp_addr)) return;
+     fp_hook_chain_t *chain = (fp_hook_chain_t *)hook_get_mem_from_origin(fp_addr);
+@@ -282,13 +327,9 @@ void fp_hook_unwrap(uintptr_t fp_addr, void *before, void *after)
+     for (int i = 0; i < FP_HOOK_CHAIN_NUM; i++) {
+         if (chain->states[i] == CHAIN_ITEM_STATE_READY)
+             if ((before && chain->befores[i] == before) || (after && chain->afters[i] == after)) {
+-                chain->states[i] = CHAIN_ITEM_STATE_BUSY;
+-                dsb(ish);
+-                chain->udata[i] = 0;
+-                chain->befores[i] = 0;
+-                chain->afters[i] = 0;
+-                dsb(ish);
++                /* its address and data stay, a task can be just about to call it */
+                 chain->states[i] = CHAIN_ITEM_STATE_EMPTY;
++                dsb(ish);
+                 break;
+             }
+     }
+@@ -302,4 +343,11 @@ void fp_hook_unwrap(uintptr_t fp_addr, void *before, void *after)
+     hook_mem_free(chain);
+     logkv("Unwrap func pointer: %llx, %llx, %llx\n", fp_addr, before, after);
+ }
++
++void fp_hook_unwrap(uintptr_t fp_addr, void *before, void *after)
++{
++    int locked = kp_work_lock(&hook_work);
++    do_fp_hook_unwrap(fp_addr, before, after);
++    kp_work_unlock(&hook_work, locked);
++}
+ KP_EXPORT_SYMBOL(fp_hook_unwrap);
+\ No newline at end of file
+diff --git a/kernel/base/hmem.c b/kernel/base/hmem.c
+index d13130a..75de060 100644
+--- a/kernel/base/hmem.c
++++ b/kernel/base/hmem.c
+@@ -3,27 +3,15 @@
+  * Copyright (C) 2023 bmax121. All Rights Reserved.
+  */
+ 
+-#include "hook.h"
++#include "hmem.h"
+ 
+-#include <stdint.h>
++#include <common.h>
++#include <kallsyms.h>
++#include <pgtable.h>
+ 
+ static uint64_t mem_region_start = 0;
+ static uint64_t mem_region_end = 0;
+ 
+-typedef struct
+-{
+-    int using;
+-    enum hook_type type;
+-    uintptr_t addr;
+-    // must align 8
+-    union
+-    {
+-        hook_t inl;
+-        hook_chain_t inl_chain;
+-        fp_hook_chain_t fp_chain;
+-    } chain __attribute__((aligned(8)));
+-} hook_mem_warp_t __attribute__((aligned(16)));
+-
+ int hook_mem_add(uint64_t start, int32_t size)
+ {
+     for (uint64_t i = start; i < start + size; i += 8) {
+@@ -43,7 +31,7 @@ void *hook_mem_zalloc(uintptr_t origin_addr, enum hook_type type)
+     for (uint64_t n = 0; n < num; n++) {
+         uint64_t slot = (next + n) % num;
+         hook_mem_warp_t *wrap = (hook_mem_warp_t *)mem_region_start + slot;
+-        if (wrap->using) continue;
++        if (wrap->using || wrap->running) continue;
+         next = slot + 1;
+ 
+         wrap->using = 1;
+@@ -81,3 +69,89 @@ void *hook_get_mem_from_origin(uint64_t origin_addr)
+     }
+     return 0;
+ }
++
++#ifndef CONFIG_X86_64
++kp_work_t hook_work;
++
++static void (*find_msleep(void))(unsigned int)
++{
++    static void (*msleep)(unsigned int) = 0;
++    if (!msleep) msleep = (typeof(msleep))kallsyms_lookup_name("msleep");
++    return msleep;
++}
++
++/* One at a time, and the others sleep: stop_machine() needs every CPU meanwhile.
++ * With interrupts off it is early boot, where nobody else can hold it. The task that
++ * holds it may come back: the init of a KPM can start an event that loads another. */
++int kp_work_lock(kp_work_t *work)
++{
++    uint64_t daif, task;
++    asm volatile("mrs %0, daif" : "=r"(daif));
++    asm volatile("mrs %0, sp_el0" : "=r"(task));
++    if (daif & 0xC0 || *(volatile uint64_t *)&work->owner == task) return 0;
++    while (atomic_cmpxchg(&work->busy, 0, 1)) {
++        if (find_msleep()) find_msleep()(1);
++    }
++    work->owner = task;
++    return 1;
++}
++
++void kp_work_unlock(kp_work_t *work, int locked)
++{
++    if (!locked) return;
++    work->owner = 0;
++    dsb(ish);
++    atomic_set(&work->busy, 0);
++}
++
++void hook_mem_note(void *replace)
++{
++    hook_t *note = hook_mem_zalloc(0, INLINE);
++    if (!note) return;
++    note->replace_addr = (uint64_t)replace;
++    hook_mem_free(note);
++}
++
++static int has_callback(void **funcs, int num, uint64_t start, uint64_t end, void *dispatcher)
++{
++    for (int i = 0; i < num; i++) {
++        uint64_t func = (uint64_t)funcs[i];
++        if (func && ((func >= start && func < end) || funcs[i] == dispatcher)) return 1;
++    }
++    return 0;
++}
++
++/* Can a task still be in code from start to end through a hook? Removed hooks keep the
++ * addresses of their callbacks, so they are found too. Waits about 3 seconds for a callback. */
++int hook_mem_in_use(uint64_t start, uint64_t end, void *dispatcher)
++{
++    dsb(ish);
++    for (uint64_t addr = mem_region_start; addr + sizeof(hook_mem_warp_t) <= mem_region_end;
++         addr += sizeof(hook_mem_warp_t)) {
++        hook_mem_warp_t *wrap = (hook_mem_warp_t *)addr;
++        hook_chain_t *inl = &wrap->chain.inl_chain;
++        fp_hook_chain_t *fp = &wrap->chain.fp_chain;
++
++        if (wrap->type == INLINE) {
++            /* it replaced a whole function, nothing tells who is still in there */
++            if (wrap->chain.inl.replace_addr >= start && wrap->chain.inl.replace_addr < end) return 1;
++            continue;
++        } else if (wrap->type == INLINE_CHAIN) {
++            if (!has_callback(inl->befores, HOOK_CHAIN_NUM, start, end, dispatcher) &&
++                !has_callback(inl->afters, HOOK_CHAIN_NUM, start, end, dispatcher))
++                continue;
++        } else if (wrap->type == FUNCTION_POINTER_CHAIN) {
++            if (!has_callback(fp->befores, FP_HOOK_CHAIN_NUM, start, end, dispatcher) &&
++                !has_callback(fp->afters, FP_HOOK_CHAIN_NUM, start, end, dispatcher))
++                continue;
++        } else {
++            continue;
++        }
++        for (int n = 0; *(volatile int32_t *)&wrap->running; n++) {
++            if (n == 200 || !find_msleep()) return 1;
++            find_msleep()(10);
++        }
++    }
++    return 0;
++}
++#endif
+diff --git a/kernel/base/hmem.h b/kernel/base/hmem.h
+index 0ffe448..d560ddd 100644
+--- a/kernel/base/hmem.h
++++ b/kernel/base/hmem.h
+@@ -7,6 +7,75 @@
+ #define _KP_HMEM_H_
+ 
+ #include <stdint.h>
++#include <hook.h>
++
++typedef struct
++{
++    int using;
++    enum hook_type type;
++    uintptr_t addr;
++    // must align 8
++    /* tasks that are inside one of the callbacks now */
++    int32_t running;
++    union
++    {
++        hook_t inl;
++        hook_chain_t inl_chain;
++        fp_hook_chain_t fp_chain;
++    } chain __attribute__((aligned(8)));
++} hook_mem_warp_t __attribute__((aligned(16)));
++
++/* Read the callback after its state: a removed one leaves its address behind */
++#ifdef CONFIG_X86_64
++#define hook_read_barrier() asm volatile("" ::: "memory")
++#else
++#define hook_read_barrier() asm volatile("dmb ishld" ::: "memory")
++#endif
++
++#if defined(CONFIG_X86_64) || defined(KP_HOOK_EXTERNAL_CHAIN_PREPARE)
++#define hook_running(chain, by)
++#define hook_is_running(chain) 0
++#define kp_work_lock(work) 0
++#define kp_work_unlock(work, locked) ((void)(locked))
++#else
++#include <pgtable.h>
++#include <asm/atomic.h>
++
++/* Part of the transits, which are copied: no calls. */
++static inline __attribute__((always_inline)) void hook_running(void *chain, int by)
++{
++    int32_t *running = &local_container_of(chain, hook_mem_warp_t, chain)->running;
++    uint32_t val, fail;
++    asm volatile("1: ldaxr %w0, %2\n"
++                 "   add %w0, %w0, %w3\n"
++                 "   stlxr %w1, %w0, %2\n"
++                 "   cbnz %w1, 1b\n"
++                 "   dmb ish\n"
++                 : "=&r"(val), "=&r"(fail), "+Q"(*running)
++                 : "r"(by)
++                 : "memory");
++}
++
++static inline int hook_is_running(void *chain)
++{
++    dsb(ish);
++    return *(volatile int32_t *)&local_container_of(chain, hook_mem_warp_t, chain)->running;
++}
++
++typedef struct
++{
++    atomic_t busy;
++    uint64_t owner;
++} kp_work_t;
++
++extern kp_work_t hook_work;
++int kp_work_lock(kp_work_t *work);
++void kp_work_unlock(kp_work_t *work, int locked);
++/* fp_hook() has no slot of its own */
++void hook_mem_note(void *replace);
++#endif
++
++int hook_mem_in_use(uint64_t start, uint64_t end, void *dispatcher);
+ 
+ int hook_mem_add(uint64_t start, int32_t size);
+ void *hook_mem_zalloc(uintptr_t origin_addr, enum hook_type type);
+diff --git a/kernel/base/hook.c b/kernel/base/hook.c
+index ec34c9c..93070fb 100644
+--- a/kernel/base/hook.c
++++ b/kernel/base/hook.c
+@@ -349,20 +349,26 @@ uint64_t __attribute__((section(".transit0.text"))) __attribute__((__noinline__)
+     hook_fargs0_t fargs;
+     fargs.skip_origin = 0;
+     fargs.chain = hook_chain;
++    hook_running(hook_chain, 1);
+     for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain0_callback func = hook_chain->befores[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     if (!fargs.skip_origin) {
+         transit0_func_t origin_func = (transit0_func_t)hook_chain->hook.relo_addr;
+         fargs.ret = origin_func();
+     }
++    hook_running(hook_chain, 1);
+     for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain0_callback func = hook_chain->afters[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     return fargs.ret;
+ }
+ #ifndef KP_HOOK_EXTERNAL_CHAIN_PREPARE
+@@ -384,20 +390,26 @@ _transit4(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3)
+     fargs.arg2 = arg2;
+     fargs.arg3 = arg3;
+     fargs.chain = hook_chain;
++    hook_running(hook_chain, 1);
+     for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain4_callback func = hook_chain->befores[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     if (!fargs.skip_origin) {
+         transit4_func_t origin_func = (transit4_func_t)hook_chain->hook.relo_addr;
+         fargs.ret = origin_func(fargs.arg0, fargs.arg1, fargs.arg2, fargs.arg3);
+     }
++    hook_running(hook_chain, 1);
+     for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain4_callback func = hook_chain->afters[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     return fargs.ret;
+ }
+ 
+@@ -425,21 +437,27 @@ _transit8(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t a
+     fargs.arg6 = arg6;
+     fargs.arg7 = arg7;
+     fargs.chain = hook_chain;
++    hook_running(hook_chain, 1);
+     for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain8_callback func = hook_chain->befores[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     if (!fargs.skip_origin) {
+         transit8_func_t origin_func = (transit8_func_t)hook_chain->hook.relo_addr;
+         fargs.ret =
+             origin_func(fargs.arg0, fargs.arg1, fargs.arg2, fargs.arg3, fargs.arg4, fargs.arg5, fargs.arg6, fargs.arg7);
+     }
++    hook_running(hook_chain, 1);
+     for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain8_callback func = hook_chain->afters[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     return fargs.ret;
+ }
+ 
+@@ -472,21 +490,27 @@ _transit12(uint64_t arg0, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t
+     fargs.arg10 = arg10;
+     fargs.arg11 = arg11;
+     fargs.chain = hook_chain;
++    hook_running(hook_chain, 1);
+     for (int32_t i = 0; i < hook_chain->chain_items_max; i++) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain12_callback func = hook_chain->befores[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     if (!fargs.skip_origin) {
+         transit12_func_t origin_func = (transit12_func_t)hook_chain->hook.relo_addr;
+         fargs.ret = origin_func(fargs.arg0, fargs.arg1, fargs.arg2, fargs.arg3, fargs.arg4, fargs.arg5, fargs.arg6,
+                                 fargs.arg7, fargs.arg8, fargs.arg9, fargs.arg10, fargs.arg11);
+     }
++    hook_running(hook_chain, 1);
+     for (int32_t i = hook_chain->chain_items_max - 1; i >= 0; i--) {
+         if (hook_chain->states[i] != CHAIN_ITEM_STATE_READY) continue;
++        hook_read_barrier();
+         hook_chain12_callback func = hook_chain->afters[i];
+         if (func) func(&fargs, hook_chain->udata[i]);
+     }
++    hook_running(hook_chain, -1);
+     return fargs.ret;
+ }
+ 
+@@ -609,7 +633,7 @@ void hook_uninstall(hook_t *hook)
+ }
+ KP_EXPORT_SYMBOL(hook_uninstall);
+ 
+-hook_err_t hook(void *func, void *replace, void **backup)
++static hook_err_t do_hook(void *func, void *replace, void **backup)
+ {
+     hook_err_t err = HOOK_NO_ERR;
+     if (!func || !replace || !backup) {
+@@ -635,9 +659,17 @@ out:
+     logkv("Hook func: %llx failed, err: %d\n", hook->func_addr, err);
+     return err;
+ }
++
++hook_err_t hook(void *func, void *replace, void **backup)
++{
++    int locked = kp_work_lock(&hook_work);
++    hook_err_t rc = do_hook(func, replace, backup);
++    kp_work_unlock(&hook_work, locked);
++    return rc;
++}
+ KP_EXPORT_SYMBOL(hook);
+ 
+-void unhook(void *func)
++static void do_unhook(void *func)
+ {
+     uint64_t origin = branch_func_addr((uint64_t)func);
+     hook_t *hook = hook_get_mem_from_origin(origin);
+@@ -646,6 +678,13 @@ void unhook(void *func)
+     hook_mem_free(hook);
+     logkv("Unhook func: %llx\n", (uint64_t)func);
+ }
++
++void unhook(void *func)
++{
++    int locked = kp_work_lock(&hook_work);
++    do_unhook(func);
++    kp_work_unlock(&hook_work, locked);
++}
+ KP_EXPORT_SYMBOL(unhook);
+ 
+ #ifndef KP_HOOK_EXTERNAL_CHAIN_PREPARE
+@@ -700,10 +739,13 @@ static hook_err_t hook_chain_prepare(uint32_t *transit, int32_t argno);
+ hook_err_t hook_chain_add(hook_chain_t *chain, void *before, void *after, void *udata)
+ {
+     for (int i = 0; i < HOOK_CHAIN_NUM; i++) {
+-        if ((before && chain->befores[i] == before) || (after && chain->afters[i] == after)) return -HOOK_DUPLICATED;
++        if (chain->states[i] == CHAIN_ITEM_STATE_READY &&
++            ((before && chain->befores[i] == before) || (after && chain->afters[i] == after)))
++            return -HOOK_DUPLICATED;
+ 
+-        // todo: atomic or lock
+-        if (chain->states[i] == CHAIN_ITEM_STATE_EMPTY) {
++        /* not one that was used before while a task can still be in its callback */
++        if (chain->states[i] == CHAIN_ITEM_STATE_EMPTY &&
++            (!(chain->befores[i] || chain->afters[i]) || !hook_is_running(chain))) {
+             chain->states[i] = CHAIN_ITEM_STATE_BUSY;
+             dsb(ish);
+             chain->udata[i] = udata;
+@@ -728,13 +770,9 @@ void hook_chain_remove(hook_chain_t *chain, void *before, void *after)
+     for (int i = 0; i < HOOK_CHAIN_NUM; i++) {
+         if (chain->states[i] == CHAIN_ITEM_STATE_READY)
+             if ((before && chain->befores[i] == before) || (after && chain->afters[i] == after)) {
+-                chain->states[i] = CHAIN_ITEM_STATE_BUSY;
+-                dsb(ish);
+-                chain->udata[i] = 0;
+-                chain->befores[i] = 0;
+-                chain->afters[i] = 0;
+-                dsb(ish);
++                /* its address and data stay, a task can be just about to call it */
+                 chain->states[i] = CHAIN_ITEM_STATE_EMPTY;
++                dsb(ish);
+                 break;
+             }
+     }
+@@ -743,7 +781,7 @@ void hook_chain_remove(hook_chain_t *chain, void *before, void *after)
+ KP_EXPORT_SYMBOL(hook_chain_remove);
+ 
+ // todo: lock
+-hook_err_t hook_wrap(void *func, int32_t argno, void *before, void *after, void *udata)
++static hook_err_t do_hook_wrap(void *func, int32_t argno, void *before, void *after, void *udata)
+ {
+     if (is_bad_address(func)) return -HOOK_BAD_ADDRESS;
+     uint64_t faddr = (uint64_t)func;
+@@ -775,9 +813,17 @@ err:
+     logkv("Wrap func: %llx failed, err: %d\n", hook->func_addr, err);
+     return err;
+ }
++
++hook_err_t hook_wrap(void *func, int32_t argno, void *before, void *after, void *udata)
++{
++    int locked = kp_work_lock(&hook_work);
++    hook_err_t rc = do_hook_wrap(func, argno, before, after, udata);
++    kp_work_unlock(&hook_work, locked);
++    return rc;
++}
+ KP_EXPORT_SYMBOL(hook_wrap);
+ 
+-void hook_unwrap_remove(void *func, void *before, void *after, int remove)
++static void do_hook_unwrap_remove(void *func, void *before, void *after, int remove)
+ {
+     if (is_bad_address(func)) return;
+     uint64_t faddr = (uint64_t)func;
+@@ -796,4 +842,11 @@ void hook_unwrap_remove(void *func, void *before, void *after, int remove)
+     hook_mem_free(chain);
+     logkv("Unwrap func: %llx\n", (uint64_t)func);
+ }
++
++void hook_unwrap_remove(void *func, void *before, void *after, int remove)
++{
++    int locked = kp_work_lock(&hook_work);
++    do_hook_unwrap_remove(func, before, after, remove);
++    kp_work_unlock(&hook_work, locked);
++}
+ KP_EXPORT_SYMBOL(hook_unwrap_remove);
+\ No newline at end of file
+diff --git a/kernel/include/hook.h b/kernel/include/hook.h
+index dde449a..e3dcefa 100644
+--- a/kernel/include/hook.h
++++ b/kernel/include/hook.h
+@@ -110,7 +110,7 @@ typedef struct
+ #define HOOK_CHAIN_NUM 0x10
+ /* GCC 14 emits a ~100-instruction _transit12 (12-arg hook chain); 0x60 left it
+  * overflowing the buffer and hook_chain_prepare failed with -HOOK_TRANSIT_NO_MEM. */
+-#define TRANSIT_INST_NUM 0x70
++#define TRANSIT_INST_NUM 0x90
+ 
+ #define FP_HOOK_CHAIN_NUM 0x20
+ 
+diff --git a/kernel/patch/common/syscall.c b/kernel/patch/common/syscall.c
+index 254c459..945dde2 100644
+--- a/kernel/patch/common/syscall.c
++++ b/kernel/patch/common/syscall.c
+@@ -385,6 +385,7 @@ static int syscall_hook_collect(int nr, int is_compat, struct syscall_hook_snaps
+ 
+     for (int i = 0; i < high; i++) {
+         if (syscall_hooks[i].state != CHAIN_ITEM_STATE_READY) continue;
++        asm volatile("dmb ishld" ::: "memory");
+         if (syscall_hooks[i].nr != nr || syscall_hooks[i].is_compat != is_compat) continue;
+         if (n >= max) break;
+         out[n].before = (syscall_hook_cb_t)syscall_hooks[i].before;
+@@ -443,14 +444,9 @@ static void syscall_hook_remove(int nr, int is_compat, void *before, void *after
+         if (before && syscall_hooks[i].before == before) match = 1;
+         if (after && syscall_hooks[i].after == after) match = 1;
+         if (!match) continue;
+-        syscall_hooks[i].state = CHAIN_ITEM_STATE_BUSY;
+-        syscall_hook_barrier();
+-        syscall_hooks[i].udata = 0;
+-        syscall_hooks[i].before = 0;
+-        syscall_hooks[i].after = 0;
+-        syscall_hooks[i].allow_skip = 0;
+-        syscall_hook_barrier();
++        /* its address and data stay, a task can be just about to call it */
+         syscall_hooks[i].state = CHAIN_ITEM_STATE_EMPTY;
++        syscall_hook_barrier();
+         break;
+     }
+ 

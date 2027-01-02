@@ -1,0 +1,42 @@
+supercall: root without the right to load kernel modules cannot load KPMs
+
+diff --git a/kernel/patch/common/supercall.c b/kernel/patch/common/supercall.c
+index 5664af1..808e5d0 100644
+--- a/kernel/patch/common/supercall.c
++++ b/kernel/patch/common/supercall.c
+@@ -32,6 +32,8 @@
+ #include <rehook.h>
+ 
+ #include <linux/umh.h>
++#include <linux/capability.h>
++#include <kallsyms.h>
+ 
+ #define KP_GFP_KERNEL 0xcc0u /* __GFP_RECLAIM | __GFP_IO | __GFP_FS */
+ 
+@@ -284,6 +286,8 @@ static long supercall(long cmd, long arg1, long arg2, long arg3, long arg4)
+     return -ENOSYS;
+ }
+ 
++static bool (*has_cap)(struct task_struct *t, int cap) = 0;
++
+ void supercall_before(hook_fargs6_t *args, void *udata)
+ {
+     if (current_uid() != 0u) // only allow root 
+@@ -298,6 +302,8 @@ void supercall_before(hook_fargs6_t *args, void *udata)
+ 
+     long cmd = ver_xx_cmd & 0xFFFF;
+     if (cmd < SUPERCALL_HELLO || cmd > SUPERCALL_MAX) return;
++    /* the same right as loading a kernel module, SELinux included */
++    if (has_cap && !has_cap(current, CAP_SYS_MODULE)) return;
+ 
+     long a1 = (long)syscall_argn(args, 2);
+     long a2 = (long)syscall_argn(args, 3);
+@@ -312,6 +318,8 @@ int supercall_install()
+ {
+     int rc = 0;
+ 
++    has_cap = (typeof(has_cap))kallsyms_lookup_name("has_capability_noaudit");
++
+     /* Route syscall 45 through the gated global dispatcher whenever
+      * invoke_syscall granularity is active so skip_origin works; otherwise fall
+      * back to hook_syscalln() (before() still performs the root check). */

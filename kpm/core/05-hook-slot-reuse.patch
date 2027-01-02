@@ -1,0 +1,25 @@
+hook: do not reuse a freed hook slot at once
+
+diff --git a/kernel/base/hmem.c b/kernel/base/hmem.c
+index 64ec496..d13130a 100644
+--- a/kernel/base/hmem.c
++++ b/kernel/base/hmem.c
+@@ -36,10 +36,15 @@ int hook_mem_add(uint64_t start, int32_t size)
+ 
+ void *hook_mem_zalloc(uintptr_t origin_addr, enum hook_type type)
+ {
+-    uint64_t start = mem_region_start;
+-    for (uint64_t addr = start; addr < mem_region_end; addr += sizeof(hook_mem_warp_t)) {
+-        hook_mem_warp_t *wrap = (hook_mem_warp_t *)addr;
++    /* A task that sleeps in a hooked function still returns through a hook that
++     * was removed meanwhile, so a freed slot is used again as late as possible. */
++    static uint64_t next = 0;
++    uint64_t num = (mem_region_end - mem_region_start) / sizeof(hook_mem_warp_t);
++    for (uint64_t n = 0; n < num; n++) {
++        uint64_t slot = (next + n) % num;
++        hook_mem_warp_t *wrap = (hook_mem_warp_t *)mem_region_start + slot;
+         if (wrap->using) continue;
++        next = slot + 1;
+ 
+         wrap->using = 1;
+         wrap->addr = origin_addr;

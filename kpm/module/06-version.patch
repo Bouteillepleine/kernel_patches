@@ -1,0 +1,14 @@
+version: v0.0.10-nms1
+
+diff --git a/module/module.prop b/module/module.prop
+index 94714d9..67fe0cb 100644
+--- a/module/module.prop
++++ b/module/module.prop
+@@ -1,6 +1,6 @@
+ id=KPatch-Next
+ name=KPatch-Next-EXP
+-version=v0.0.10
++version=v0.0.10-nms1
+ versionCode=10
+ author=rifsxd, KOWX712, 741afb7
+ description=Standalone implementation of KPM support for Magisk/KernelSU

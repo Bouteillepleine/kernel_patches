@@ -1,0 +1,74 @@
+boot: pause KPMs after a start that did not finish, keep KPMs that fail to load
+
+diff --git a/module/post-fs-data.sh b/module/post-fs-data.sh
+index 97e2c67..1deaa1c 100644
+--- a/module/post-fs-data.sh
++++ b/module/post-fs-data.sh
+@@ -7,9 +7,20 @@ STATUS_SH="$SERVICE_D/kp-next.sh"
+ PATH="$MODDIR/bin:$PATH"
+ 
+ mkdir -p "$KPNDIR"
+-if ! kpatch event post-fs-data before; then
+-    # echo "$(date '+%Y-%m-%d %H:%M:%S') failed to report post-fs-data event" >> "$KPNDIR/post-fs-data.log"
+-    :
++# "starting" stays behind when the phone does not finish a start with KPMs. They are then
++# paused until the user turns them on again in the WebUI.
++if [ -e "$KPNDIR/starting" ]; then
++    touch "$KPNDIR/paused"
++    rm -f "$KPNDIR/starting"
++fi
++if [ ! -e "$KPNDIR/paused" ] && [ -n "$(kpatch hello)" ]; then
++    for kpm in "$KPNDIR"/kpm/*.kpm "$KPNDIR"/installed-kpm/*/*.kpm; do
++        [ -s "$kpm" ] && [ ! -e "${kpm%/*}/disable" ] || continue
++        touch "$KPNDIR/starting"
++        fsync "$KPNDIR/starting" 2>/dev/null || sync
++        break
++    done
++    kpatch event post-fs-data before
+ fi
+ 
+ mkdir -p "$SERVICE_D"
+diff --git a/module/service.sh b/module/service.sh
+index 077a486..c4165e3 100644
+--- a/module/service.sh
++++ b/module/service.sh
+@@ -11,10 +11,13 @@ if [ -z "$(kpatch hello)" ]; then
+     exit 0
+ fi
+ 
+-for kpm in $KPNDIR/kpm/*.kpm; do
+-    [ -s "$kpm" ] || continue
+-    kpatch kpm load "$kpm" || rm -f "$kpm"
+-done
++rm -f "$KPNDIR/failed"
++if [ ! -e "$KPNDIR/paused" ]; then
++    for kpm in "$KPNDIR"/kpm/*.kpm; do
++        [ -s "$kpm" ] || continue
++        kpatch kpm load "$kpm" || echo "${kpm##*/}" >> "$KPNDIR/failed"
++    done
++fi
+ 
+ if [ -n "$REHOOK" ]; then
+     if [ "$REHOOK" = "enable" ] || [ "$REHOOK" = "disable" ]; then
+@@ -27,6 +30,8 @@ fi
+ until [ "$(getprop sys.boot_completed)" = "1" ]; do
+     sleep 1
+ done
++# A KPM can also stop the phone right after the start.
++(sleep 30; rm -f "$KPNDIR/starting") &
+ 
+ [ -f "$CONFIG" ] || exit 0
+ 
+diff --git a/module/status.sh b/module/status.sh
+index e53124c..a080d5d 100644
+--- a/module/status.sh
++++ b/module/status.sh
+@@ -49,6 +49,8 @@ if [ -n "$(kpatch hello)" ]; then
+     [ -z "$REHOOK_MODE" ] && REHOOK_MODE="enabled"
+ 
+     string="$active | kpmodule: $KPM_COUNT 💉 | rehook: $REHOOK_MODE 🪝"
++    [ -s "$KPNDIR/failed" ] && string="$string | $(wc -l < "$KPNDIR/failed") KPM failed to load"
++    [ -e "$KPNDIR/paused" ] && string="$active | KPMs paused, the last start did not finish: open the WebUI"
+ fi
+ 
+ restore_prop_if_needed
